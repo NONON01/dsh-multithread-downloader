@@ -1,6 +1,70 @@
 # Changelog
 
-## 1.6.0（2026-11-29，未发布）
+## 2.0.0（2026-12-05）
+
+> 一次发布补齐 1.7.0 / 1.8.0 / 1.9.0 三段未单独发布的内容（npm 上一个版本仍是 1.6.0），
+> 下面三节保留原有的分节记录。**破坏性变更：**`bin/` 原生目录选择器整去掉（目录由 DSH 选）、
+> 「从浏览器导入」只留扩展桥与 Firefox 两条通道（CDP 接管与磁盘快照整链移除）、扩展桥去掉配对码
+> （扩展 ID 由 manifest `key` 推导，需在浏览器里重新加载一次扩展）、站点 Cookie 存储 schema 14 → 15
+> （首次读出旧文件时就地拆成条目，不需要手工迁移）。
+
+- 变更：**面板与扩展弹窗各去掉一个没用的按钮，复制目录挪进说明流程**。面板扩展桥工具栏只留「读取」（原「重新读取」），「复制扩展目录」不再占工具栏右侧——它挪到「加载已解压的扩展程序」那句说明后面变成「复制插件目录」按钮（未连上时出现在说明行，连上后在工具栏原位），拿路径的场景和读说明的场景贴在一起；扩展弹窗删掉「清除已保存的凭据」——连接凭 `Origin` 自动完成，清掉 token 只会让下一轮立刻重连，点了没有任何可见变化。文案统一把「重新读取」叫「读取」（含 Host 报错与文档）
+
+- 变更：**「从浏览器导入」页只留两条真通道**——Chromium 系走扩展桥，Firefox 走直接读取；**CDP 接管与磁盘快照整条链路移除**：`lib/cdp.js`、`lib/browser-profile.js`、`/cookies/browser/{scan,preview,import,local/scan,local/read,local/kill}` 六条路由、`listCookieSources`/`previewBrowserCookies`/`importBrowserCookies`、`listLocalBrowsers`/`readLocalBrowser`/`killLocalBrowser`/`rememberBrowserRead`/`takeBrowserRead` 与 Host 内存里的读取缓存，连同面板的「本机浏览器（诊断）」「结束浏览器进程」「连调试端口」三个区块、对应文案与样式一起删除。原因：Chrome/Edge 127+ 的 App-Bound 加密让「复制配置再读」必然读 0 条，而 CDP 要求日常浏览器自己开调试端口——两条都不值得继续占着这个页面；需要 Chromium 登录态的人用扩展桥即可
+- 新增：**Firefox 直接读取**（`lib/firefox.js`）。Firefox 的 Cookie 值在 `cookies.sqlite` 里就是明文（NSS 密钥库只用于登录密码），所以不需要扩展、也不用关浏览器：解析 `profiles.ini` 列出配置（Windows `%APPDATA%\Mozilla\Firefox`、Linux `~/.mozilla/firefox` 与 snap / flatpak、macOS `~/Library/Application Support/Firefox`；`[ProfileN]` 与 `[Install…]` 两种默认写法都认），用 `node:sqlite` **只读**打开 Cookie 库数条数与会话数；活库在 WAL 上读不动时才把 `cookies.sqlite` + `-wal` + `-shm` 复制到 `%TEMP%\dsh-firefox-cookies-*`，读完立刻删副本。`readFirefoxCookies()` 把行翻译成插件条目（PRTime 微秒 → 毫秒、前导点 = 包含子域、`expiry=0` = 会话 Cookie）。新增 `/cookies/firefox/scan`、`/cookies/firefox/import`（`{id, domains}`，域名留空 = 全部，按域过滤后走同一条 `saveSiteCookies()`）；面板该页签下半部分换成「Firefox（直接读取）」：配置名 / 条数 / 会话数 / 可读状态 + 域名过滤 + 每行「导入」，导入后同样做最多 5 个域名的 HEAD 有效性检查。便携版可用构造参数 `firefoxRoots` 指定配置根目录
+- 变更：`lib/cookies.js` 新增 `summarizeCookieHosts`（按域汇总条数 / 已过期 / 会话，**不含值**），扩展桥与 Firefox 共用；`lib/index.js` 与 `package.json` 的 `exports` 去掉 `./cdp`、`./browser-profile`，加 `./firefox`
+- 测试：删 `test/cdp.test.mjs`（7 项）与 `test/browser-profile.test.mjs`（13 项），新增 `test/firefox.test.mjs`（13 项：`profiles.ini` 两种默认写法与坏行、Windows/Linux 配置根目录、配置枚举与坏配置只记 `readable=false`、条目字段翻译、副本读取路径、空值与重复键计数、缺库报错）；host 侧把两条「接管导入」用例换成三条 Firefox 导入用例（按域筛选含子域、错误分支、空配置）。总数 181 → 175
+- 新增：**扩展桥免配对**——`extension/manifest.json` 里写了固定 `key`（SPKI DER，base64），扩展 ID 由它推导且恒定（`knmlomlnfijggnfekmelaaalfokjllpk`）。`lib/cookie-bridge.js` 新增 `extensionIdFromKey()` 与 `POST /hello`：只接受 `Origin: chrome-extension://<登记过的扩展 ID>`，命中即发与配对相同的 token。浏览器在跨源请求上自动带真实 Origin、网页伪造不了，本机进程即使能伪造也本来就能读 0600 的 token 文件，安全级别不变。**效果：扩展加载完几秒内自动连上，不用点扩展图标、不用抄配对码。**
+
+- 新增：**扩展桥改成「连上即推快照、勾选即导入」**：`lib/cookie-bridge.js` 新增 `POST /index`（扩展一次推来整份 Cookie 快照，值也在里面；Host 只放在内存里，日志与状态接口里只有域名和条数）与 `GET /cmd?wait=25` 长轮询（只剩 `refresh`：让扩展重推一份）；`status` 回 `connected` / `connectedAgoSec` / `index{at,ageSec,hosts,total,domains,truncated}`；`importCookies()` **不再向扩展要数据**，直接从快照里按域名挑条目交给 `onCookies`，所以导入是即时的、浏览器关掉也能导；`refreshIndex()` 取代 `rotateCode()`；新增 `indexFromCookies()` 从条目算站点清单（同域合并、按条数排序），`MAX_INDEX_ROWS` 限制回给面板的行数
+- 变更：`extension/background.js` 连上后先推一次快照（`POST /index`）再挂长轮询；收到 `refresh` 重推快照，**`export` 命令整条删除**——Cookie 只读一次。没 token 时先调 `/hello` 自动连接（插件重置 token 后 403 会清掉本地凭据，下一轮自己重连）。弹窗只剩连接状态、上次推送结果、「重新读取并发送」与「清除凭据」；manifest 升到 1.2.0。
+- 变更：面板「从浏览器导入」的扩展桥区块换成**站点清单**——扩展连上后清单自动出现（勾选框 + 筛选 + 全选/全不选 + 「导入所选」），状态显示「已连接 · N 个站点 / M 条（X 秒前读取，可直接导入）」，扩展已断开但快照还在时改成「仍可导入」；不再需要填域名，也不再有「探测」，未连上时每 4 秒自动刷一次状态（最多 90 秒），连上即长出列表。
+- 变更：**配对码整条链路删除**——`/pair`、`newPairCode`、`PAIR_CODE_TTL_MS`、`rotateCode`、`status.code`/`codeUsed`/`importable`，连同扩展弹窗里的配对码与端口输入框一起移除；改了 manifest 的副本因为 ID 不同会被 403 拒绝。路由 `/cookies/bridge/code` 换成 `/cookies/bridge/refresh`（路由数 18 → 18）。
+- 变更：`extension/background.js` 连上后先推一次清单（`POST /index`）再挂长轮询；收到 `refresh` 重推清单、收到 `export` 才用 `chrome.cookies` 读选中的域名并回传。弹窗只剩连接状态、上次推送/导入结果、「重新读取并发送」与「清除凭据」；manifest 升到 1.2.0。
+- 测试：`test/cookie-bridge.test.mjs` 13 → 20 项——扩展 ID 推导钉死 manifest `key`；`/hello` 正确 Origin 通过、别的扩展 / 普通网页 / 不带 Origin 一律 403；`/pair` 已不存在（404）；快照推送要 token、从条目算出的站点清单按域合并排序、状态里读不到值；长轮询无命令回 204；导入直接从快照挑数据（不产生 export 命令、耗时 <1s）、扩展睡过去也能导、`onCookies` 抛错时报告 `ok:false`；`refreshIndex` 往返与超时。
+
+- 修复：**扩展推来的不是 Cookie 快照时不再静默成功**。旧版扩展（只推站点清单、没有 `cookies` 数组）撞上新 Host 时，`POST /index` 以前把缺字段当成空快照、还回 `ok:true`，面板只剩「扩展已连接，正在接收 Cookie 快照…」，谁也看不出该点「重新加载」。现在 `handleIndex` 对非数组 body 回 **400** 并带上收到的键名（`shape`），扩展弹窗据此显示「上次推送失败：这个扩展推的还不是 Cookie 快照…」；`status.lastPush` 记 `{at, reason, ok, raw, entries, error}`，面板在「连上了但清单是空的」时直接说出原因（扩展读到 0 条 / 推来 N 条但一条都落不成站点 / 被拒），不再只显示「正在接收」。扩展 `manifest` 升到 1.3.0、弹窗多显示「Host 认下 N 个站点」；测试 +1（179 项）
+
+## 1.8.0（含在 2.0.0 中，未单独发布）
+
+- 新增：**浏览器扩展桥**（`lib/cookie-bridge.js` + `extension/`）——从日常浏览器导入登录态的正解。自带一个最小 MV3 扩展（`permissions: cookies, storage, alarms`），在浏览器进程里调 `chrome.cookies.getAll`，由浏览器自己解密后经 `127.0.0.1:53821` 回传给 Host。**不复制配置、不用退出浏览器、不碰 App-Bound 加密**，因此绕开了「副本解不开 v20、还会把条目丢掉」这个死路。配对：面板显示 6 位一次性配对码（10 分钟有效、用后作废），扩展 `POST /pair` 换 token（`<profile>/multithread-downloader-bridge-token`，0600），之后带 `x-mtd-token` 轮询 `GET /pending`（MV3 的 alarm 最短 30 秒）并 `POST /cookies`。域名过滤在 Host 侧再做一遍（`.example.com` 与 `example.com` 都算命中，空清单 = 全部）；Cookie 值不进日志/工具输出/对话，面板只有域名与条数
+- 新增：面板「从浏览器导入」顶部换成扩展桥：连接状态、**配对码**与「换一个配对码」、**复制扩展目录**、域名输入框、「探测」（只统计）/「从浏览器导入」（落盘）；导入后 Host 对填了的域名各发一次 HEAD（最多 5 个）做**有效性检查**，`200` / `401/403` 直接列出来，省得拿死 Cookie 去下大文件。新路由 `/cookies/bridge/status`、`/cookies/bridge/code`、`/cookies/bridge/import`（等扩展回话最多 45 秒，超时是可重试的错误而不是卡死）。配对成功后码即作废，状态里回 `codeUsed: true`，面板显示「已配对，不需要配对码」而不是「已过期」
+- 变更：**「磁盘快照」停用**（按钮、警告框、「确认快照」与 `/cookies/browser/local/read` 的面板入口全部移除，只留一段说明）。原因写在 SECURITY：Chrome/Edge 127+ 的 App-Bound 密钥绑在原始配置路径上，副本启动后解不开、还会把这些条目从副本里丢掉（实测 863 条 → 0 条）。同页保留「本机浏览器（诊断）」清单与**「结束浏览器进程」**（`/cookies/browser/local/kill`），因为旧版浏览器上仍可能需要放开被独占的 Cookie 库
+- 测试：新增 `test/cookie-bridge.test.mjs`（13 项：域名清单/子域过滤/条目翻译/端口与配对码、token 复用、配对码错拒/一次性、无 token 调不动 `/pending`、token 不进状态、导入过滤后交给 `onCookies`、dryRun、403/409、未配对直接报错、超时返回、dispose 后端口关闭）；插件侧路由 19 → 22。总数 164 → 177（`npm test` 177 项全绿）
+- 变更：**Cookie 导入改为手动填写**。浏览器把 Cookie 加密存在本地数据库里（Windows DPAPI / App-Bound、Linux 系统密钥环），插件读不到也不再去读；此前的「选浏览器 → 扫描整库 → 按域名勾选」整条链路移除（`lib/cookies.js` 里 Chromium/Firefox 的数据库读取与解密代码一并删除，不再依赖 `node:sqlite`）
+- 变更：Cookie 面板**改名「Cookie 管理」并从高级选项里移出**——入口改到「新建下载」卡片右上角的按钮（旁边显示当前站点已保存的条数与「清除」，未保存任何 Cookie 时按钮也在），不必展开高级选项；高级选项只剩请求头、校验与批量 URL
+- 新增：面板 Cookie 弹窗——**名称、内容、域必填**，**路径、发送（仅限相同站点 / 包含子域）、HttpOnly、已创建、到期**可选；支持把整段文本粘进来一次解析（Cookie 头、每行一条、DevTools 表格、`Set-Cookie:`、JSON、以及「名称 / 内容 / 域 …」这种单条表单），解析结果可继续逐条修改；已保存站点列出 Cookie 名，可逐条或整站删除
+- 新增：`cookies` 工具（save / list / remove），供 Agent 直接接受用户发来的文本或截图：文本与逐项口述直接保存；截图**由 Agent 自己读图**后把文字交给 `save`——插件不做 OCR，也不引入任何识别依赖
+- 新增：**Cookie 管理面板化**（四个页签：已保存 / 从浏览器导入 / 手动填写 / 批量粘贴）。「已保存」按一级域分组（`example.com` 下挂 `api.example.com`、`www.example.com`，子域行缩进并把父域压暗），每条一行显示名字、路径、到期与状态——**已过期标红（左侧红条）、未过期标绿（左侧绿条）、没有到期时间按会话 Cookie 处理不着色也不打状态**；支持全选 / 按组全选 / 按组删除 / 删除整站 / 删除所选 / **单条重编辑**（行内展开表单，改名或改域会把条目搬到正确分组，清空到期即变会话 Cookie）
+- 新增：**磁盘快照**（`lib/browser-profile.js`，补上「CDP 接管拿不到日常浏览器登录态」这个洞；此前叫「一键接管本机浏览器配置 / CDP 接管」，现在统一叫磁盘快照）。面板「从浏览器导入」顶部：列出本机 Edge / Chrome / Brave / Chromium 的配置目录（`Default`、`Profile 1`…）与各自的 Cookie 条数、会话条数、是否正被占用（浏览器独占 Cookie 库时 `fs.open` 直接 `EBUSY`，那一行显示「正在使用」，快照按钮不可点）。点「磁盘快照」会**先弹一个警告框**（会复制哪些文件、起一个无窗口实例、读完删副本、副本期间可被本机进程访问、必须先退出浏览器），点「确认快照」才真的执行；确认后 Host 只把**最小一份配置**（`Local State` + `<profile>/Network/Cookies`，通常几十 KB 到几 MB）复制到系统临时目录 `dsh-cookie-takeover-*`，把副本里**会话 Cookie** 的 `is_persistent/has_expires/expires_utc` 三个标记位改掉（密文原样不动；不改的话重启后的浏览器会把这些登录态丢掉），再用 `--headless=new --remote-debugging-port=0` 起一个**无窗口**实例（端口从 `DevToolsActivePort` 读，不占 9222），`Storage.getCookies` 读完**立刻关进程、删副本**。原配置全程只读：不启动、不修改、不写回。新增 `/cookies/browser/local/scan`、`/cookies/browser/local/read`；`/cookies/browser/import` 认 `sourceId`（快照读到的条目在 Host 内存里缓存 10 分钟、最多 3 份，用于「勾选 → 导入」，不落盘）。打开页签时自动静默扫一次
+- 新增：**结束浏览器进程**按钮（`browserImageName` / `browserProcesses` / `closeBrowserProcesses` / `waitCookieDatabaseFree`，`/cookies/browser/local/kill`）。磁盘快照要求那个浏览器先退出（Windows 上它独占 Cookie 库，`fs.open` 直接 `EBUSY`），以前只能让用户自己去托盘里关；现在「正在使用」那一行旁边就有按钮，**先弹警告框**（没保存的页面会丢、浏览器不会自己回来），确认后先 `taskkill /PID` 正常关闭、等一会儿仍被占用才 `taskkill /T /F` 强杀整棵进程树，再轮询等 Cookie 库真的空下来；结束完自动重扫，那一行随即变成「可快照」。只结束**这一份安装**的进程：按可执行文件所在目录过滤，Chrome 与 Chromium（都叫 `chrome.exe`）不会被一起带走；拿不到路径时退回按进程名，宁可多杀一个同类进程也不让按钮按了没反应。返回 `{matched, graceful, forced, remaining, freed}`
+- 变更：面板文案统一——「从浏览器导入」页签里原来的「CDP 接管」全部改叫「磁盘快照」，原来那段「复制日常配置读不出来」的说明删掉（那说的是离线解密，磁盘快照走的是让浏览器自己解密）；连调试端口的区块降为**备选路径**并说明日常浏览器没有端口
+- 修复：`lib/cdp.js` 的 `probeHttp` 之前没导出，接管模块没法复用同一套 HTTP 探测
+- 新增：**从浏览器导入（CDP 接管）**——`lib/cdp.js`。不再尝试离线解密浏览器数据库（Chrome 127+ 的 App-Bound 加密让这条路线在 Windows 上必然读 0 条，复制 profile 也一样），改为连上一个**自己开着调试端口**的 Chromium，发一条 `Storage.getCookies`，拿回浏览器已经解密好的明文。发现顺序：已知工具的状态文件（本机 ego-browser 的 `browser.json`）→ 标准端口（9222 等）→ 可选「深扫全部端口」；也支持手填 `127.0.0.1:9222` 或 `ws://…`。实现只用 Node 自带的全局 `WebSocket`，不引第三方 CDP 库；只**连**不**开**、不写浏览器、不导航、不注入脚本，端口与 ws 地址不落盘
+- 变更：**Cookie 判重从「名字」改成「域 + 路径 + 名称」**——`/` 下的 `sid` 与 `/api` 下的 `sid` 是两条不同的 Cookie（浏览器也是这么存的），旧规则会把其中一条吃掉；`cookies` 工具的 `list` 输出保持精简（域名/名字/条数/过期名单，不含值、不含逐条明细）
+- 变更：Cookie 列表不再下发明文：`/cookies/list` 只给属性与状态，用户点「编辑」时 `/cookies/get` 才单独取一次值；新增 `/cookies/update`（单条改）、`/cookies/remove` 的批量形态 `{items:[{host,key}]}`，以及 `/cookies/browser/scan`、`/cookies/browser/preview`（只回域名与条数）、`/cookies/browser/import`
+- 变更：站点 Cookie 存储从「拼好的 Cookie 头」改为**条目数组**（`name/value/domain/path/hostOnly/httpOnly/createdAt/expiresAt`）——发送时按精确主机 → 逐级父域、路径、到期逐条筛选，host-only 不会外溢到子域，过期的不再发送；schema 14 → 15，旧文件读取时就地拆成条目，无需迁移步骤
+- 变更：移除 `downloader` 工具的 `browserCookies` 参数；下载任务仍自动带上同域已保存的 Cookie（`headers.Cookie` 显式给出时以用户为准）
+- 变更：HTTP API 改为 `/cookies/list`（清单，不含值）、`/cookies/parse`（只解析）、`/cookies/save`（同名覆盖、其余保留）、`/cookies/remove`（单条或整站）；旧的 `/cookies`、`/cookies/import`、`/cookies/browsers`、`/cookies/scan`、`/cookies/clear` 全部移除
+- 测试：`test/cookies.test.mjs` 重写为解析/合并/匹配并补一级域分组/状态/逐条视图/单条改（21 项）；新增 `test/cdp.test.mjs`（7 项，自建假 CDP 端点验握手、`Storage.getCookies` 往返、字段翻译、地址解析与扫描）与 `test/browser-profile.test.mjs`（10 项：配置根目录/配置目录识别、`Network/Cookies` 与老路径、条数与会话数、缺库不抛错、改标记只动会话行且密文不变、`DevToolsActivePort` 解析、只复制该复制的、扫描结果、清理）；宿主侧补 Cookie 面板的明细/取改/跨域搬移/批量删除、CDP 导入落盘与**接管 sourceId 的一次性缓存/过期/空勾选**（2 项）；插件侧 4 工具 / 19 路由与 `cookies` 工具闭环。总数 126 → 164
+
+## 1.7.0（含在 2.0.0 中，未单独发布）
+
+- 界面：主页面重做视觉与信息层级——同一套圆角/间距/字号，「新建下载」收进一张卡片（高级选项内嵌其中），设置卡片、工具栏、任务列表统一风格；统计栏与查看方式合并成一条工具栏，窄屏自动换行
+- 界面：**高级选项整段重做**——标题带折叠箭头与「请求头 · 校验 · 批量」摘要；三组字段各成一块（标题行 + 控件 + 说明），输入框与多行文本**占满整行**（此前被 `width: auto` 压成 200px 宽，`Referer:` 值会折到下一行）；校验算法下拉收窄到 104px 与输入框同高；批量 URL 带 `n/20` 计数，超过 20 行计数变红；Cookie 行改为「从浏览器导入 / 导入当前站点 / 清除」按钮组并常驻说明文字
+- 修复：**「导入」按钮此前永远灰着**——它要求先点「从浏览器读取」拿到预览、且预览里至少有一条 Cookie 才能点击，而灰按钮上的提示用户看不到。现在按钮除了「正在读取」以外**任何时候都可点**；地址为空时点下去不是静默失败，而是把焦点送回地址框、就地红字说明「先填写上方下载地址」，输入即消失；地址解析也放宽（没写协议的裸域名按 `https` 补全）
+- 新增：**浏览器 Cookie 选择器**——「从浏览器导入」不再是「按当前 URL 猜站点」，而是：列出本机**检测到的浏览器**（标注各自 profile 数，没装的不显示条数）→ 选中后扫描该浏览器本机存储的**全部** Cookie → **按域名分组**列出（域名 / 条数 / Cookie 名，支持全选与按关键字筛选，地址框有地址时相关域名默认勾上）→ 勾选后一次保存为站点 Cookie 头。Cookie 值全程不离 Host：面板只拿到域名与条数，保存时 Host 用内存里的同一份扫描结果拼头（缓存 10 分钟，重复导入不重新解密）。地址框已填好时仍可点「导入当前站点」跳过选择器
+- 修复：英文界面下「批量超过 20 个」的报错仍是中文（`form.batchTooMany` 未翻译）
+- 新增：任务列表**三种查看方式**——基本（名称/状态/进度条/操作）、详细信息（默认，加大小/速度/ETA/线程/保存路径）、完整（再加进度曲线与停滞/指纹/风控提示）。切换记在浏览器 `localStorage` 里，刷新后保持
+- 变更：**移除插件自带的原生目录选择器**（`bin/picker.exe`、`bin/picker.cs`、`bin/build.ps1`、`osascript`、`zenity`/`kdialog` 调用与插件内目录浏览弹窗全部删除）。目录选择改用 DSH 的 `ctx.directoryPicker`：有原生能力时「选择…」调用系统对话框；纯 Web 部署或缺失原生选择器的 Linux 直接提示「无可用目录选择器，请直接输入下载路径」。目录输入框始终可用
+- 变更：并发限制数上限从 64 调到 **128**（面板候选值加 96/128，Host 校验、工具说明、文档同步）
+- 新增：**主流平台预设 Referer**（`lib/referer.js`）。GitHub / SourceForge / Google Drive / OneDrive / 百度网盘 / 腾讯云 COS / 阿里云 OSS / 七牛 / 123 云盘 / 蓝奏云 / pixeldrain / MediaFire / MEGA / B 站 / Hugging Face / ModelScope / Steam / Discord / Twitter/X / Patreon 命中且用户没给 Referer 时自动补；设置里可关
+- 新增：**从本机真实浏览器导入站点 Cookie**（`lib/cookies.js` + 面板「从浏览器导入 / 导入当前站点 / 清除」+ 工具参数 `browserCookies`）。支持 Chromium 家族与 Firefox：Windows 走 DPAPI + AES-256-GCM，Linux 走 PBKDF2 peanuts（CBC/GCM）；Chrome/Edge 127+ 的 App-Bound 加密与 Linux `v11`（系统密钥环）读不到时按浏览器给出原因。数据库先复制到临时目录只读打开，不回传 Cookie 值；导入的站点 Cookie 按主机名存于 Host 设置文件，POSIX 权限 0600，新任务自动带上（用户显式设置的 Cookie/Referer 优先）
+- 新增：HTTP API `/cookies`（预览）、`/cookies/import`、`/cookies/browsers`（本机浏览器清单）、`/cookies/scan`（整库扫描按域名分组，不含值）、`/cookies/save`（保存勾选域名）、`/cookies/clear`；`/pick-directory` 改为只探测 DSH 的目录选择能力（`{probe:true}` 不弹界面）
+- Linux（Ubuntu 等）适配：文件名清理按 POSIX 规则（不再把 `:` `*` `?` 等合法字符替换掉，只处理 `/` 与 NUL），超长名字按 UTF-8 字节截断到 240 字节；XDG 下载目录解析沿用并补测试；设置文件权限收紧；Cookie 导入对 Firefox/Chromium 均有实现
+- 测试：新增 `test/cookies.test.mjs`（15 项，含整库扫描/域名分组/浏览器清单）、`test/referer.test.mjs`（6 项），宿主侧新增 7 项（预设 Referer 注入、站点 Cookie 父域/精确命中与用户优先、导入落盘与清除、128 上限、POSIX 文件名、schema v14 落盘）；插件的路由/探测断言同步更新。总数 97 → 126
+
+## 1.6.0（已发布）
 
 - 新增：**进度曲线覆盖全程**。原来只保留最近 240 个采样点（约 4 分钟），下了一小时的任务曲线只剩最后一小段。现在采样分两档：最近两分钟仍是 1 秒一个点，更早的历史进「粗档」（120 个桶），粗档一满就整体合并、每格时长翻倍——点数上限仍是 240、`/api/mtd/state` 的响应体（240 点约 7.8 KB/任务）不变，但曲线从第 0 秒画到当前，长任务看到的是完整趋势
 - 说明：折叠是**取均值**而不是丢点。早先试过「点数满了丢掉最老的点」与「相邻点二选一」，两种做法都会让开头只剩一个孤点再接一大段空白；取均值不会丢时间段，只是那段的分辨率变粗
@@ -26,7 +90,7 @@
 - 改进：`http_probe` 输出 `contentType`，并在「目标不是网页却回 `text/html`」时给出软拦截警告（下载前就能判断该不该补 Cookie）；探测失败报错也会带上提供商与建议
 - 测试：新增 11 项——200 + HTML 拦截页不得交付（带与不带 `content-type` 两种）、206 `Content-Range` 错位不污染文件、错位后退回单连接仍交付正确字节、522 重试后完成、HEAD 200 + Range 405 单连接完成、`bytes */0` 空文件成功、无 Range 流中途断连后从头重写、致命失败快速中止、同波风控只降一档且空闲后衰减、弱 ETag 不算版本变化。总数 86 → 97
 
-## 未发布
+## 文档与维护（随 1.6.0 发布）
 
 - 文档：开发文档改为**模块化结构**（本地文档，不入库）。`docs/DEVELOPMENT.md` 变成索引（阅读路径 + 模块地图 + 全局约定 + 三个「唯一实现」），正文拆到 `docs/dev/` 16 册：架构、任务与全局状态、下载流程、分片规划与爬升、续传与指纹、限速与自适应、停滞看门狗、网络与 DoH、存储与 schema、HTTP 路由、客户端、工具与提示词、测试、发布、已知限制、联动表。每册开头写明代码位置与「上游/下游/联动」，内容按代码校正（补状态机、错误码表、看门狗实测时间线、配置键名差异）
 - 文档：新增联动表 `docs/dev/change-map.md`，把「加设置项要改六处」「加任务字段要同步 schema」这类反复踩的坑固化成复查清单

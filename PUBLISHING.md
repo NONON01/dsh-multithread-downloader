@@ -7,11 +7,10 @@
 - 包名 `dsh-multithread-downloader`（npm 公共 registry 当前可用）
 - LICENSE (MIT)、CHANGELOG、SECURITY、PUBLISHING
 - `engines.dsh >=0.2.1-rc.2`，`peerDependencies.@deepseek-ai/dsh`
-- 单元/集成测试 67 项通过；CI 覆盖 Linux/Windows/macOS × Node 22/24
+- 单元/集成测试 121 项通过；CI 覆盖 Linux/Windows/macOS × Node 22/24
 - `npm pack` 产物已验证可解包、入口可解析
 - 明确非目标：FTP/SFTP、BT、浏览器接管、代理、HLS/DASH
-- 原生助手构建脚本 `bin/build.ps1`
-  - `bin/picker.exe` SHA-256：`8b4a4f2c6683fbedd26647d8a1ed306ea9c3daaaa24fd6798ee9089368dd330f`
+- 1.7.0 起包内不再包含任何原生二进制（`bin/` 整个移除，目录选择交给 DSH）
 
 ## npm
 

@@ -7,22 +7,40 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, parse, resolve } from 'node:path'
+import { dirname, join, parse, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import {
-  NATIVE_PICKER,
   SETTINGS_SCHEMA_VERSION,
   autoThreadsForBytes,
-  browseDirectory,
   defaultDownloadDirectory,
-  electronDialog,
   filenameFromUrl,
   freeDiskBytes,
-  pickNativeDirectory,
+  normalizeSiteCookies,
   readSettingsFile,
   sanitizeFilename,
   uniqueName,
 } from './lib/files.js'
+import { withPresetReferer } from './lib/referer.js'
+import {
+  applyCookiePatch,
+  cookieHeaderValue,
+  cookieKey,
+  cookiesForUrl,
+  describeCookieEntries,
+  domainGroupOf,
+  entriesFromHeader,
+  groupEntriesByDomain,
+  isCookieExpired,
+  mergeCookieEntries,
+  normalizeCookieEntry,
+  normalizeCookieHost,
+  parseCookieText,
+  removeCookieEntry,
+  summarizeCookieHosts,
+} from './lib/cookies.js'
+import { listFirefoxProfiles as scanFirefoxProfiles, readFirefoxCookies } from './lib/firefox.js'
+import { createCookieBridge, extensionIdFromKey, normalizeDomains } from './lib/cookie-bridge.js'
 import {
   MAX_ATTEMPTS,
   USER_AGENT,
@@ -67,6 +85,23 @@ import {
 import { DOH_PROVIDERS, createDohDispatcher, ipFamilyOf, normalizeDohProvider, resolverFor } from './lib/doh.js'
 
 const API_PREFIX = '/api/mtd'
+/** 浏览器扩展目录：面板里的「复制插件目录」指向这里，用户加载已解压扩展时选它。 */
+const BRIDGE_EXTENSION_PATH = join(dirname(fileURLToPath(import.meta.url)), 'extension')
+/**
+ * 扩展的固定 ID：由 `extension/manifest.json` 里的公共 `key` 推出。
+ *
+ * 有它，扩展加载完就能凭 Origin 自动连上（不需要任何配对码）；改了 key 或
+ * 改了 manifest 的副本会得到另一个 ID，那种副本会被拒绝——请用插件自带的那份。
+ */
+const BRIDGE_EXTENSION_IDS = (() => {
+  try {
+    const manifest = JSON.parse(readFileSync(join(BRIDGE_EXTENSION_PATH, 'manifest.json'), 'utf8'))
+    const id = extensionIdFromKey(manifest?.key)
+    return id === '' ? [] : [id]
+  } catch {
+    return []
+  }
+})()
 const MAX_THREADS = 16
 const MAX_TASKS = 100
 /**
@@ -74,7 +109,7 @@ const MAX_TASKS = 100
  * 用户可在面板调整，Agent 自主模式同样受它约束；设备高负载时实际生效值会被临时调低。
  */
 const DEFAULT_MAX_CONNECTIONS = 16
-const MAX_CONNECTIONS = 64
+const MAX_CONNECTIONS = 128
 /** 同时活跃的任务数上限，避免大量任务各占一个文件句柄；实际还受连接预算约束。 */
 const MAX_ACTIVE_TASKS = 32
 /** 每个连接一次最多读这么多，读完让出槽位，保证多任务在预算内轮转而不是被一个任务占满。 */
@@ -1893,6 +1928,47 @@ class DownloadTask {
   }
 }
 
+/** 大小写不敏感地取一个请求头的值；不存在时返回空串。 */
+function headerValue(headers, name) {
+  const wanted = name.toLowerCase()
+  for (const [key, value] of Object.entries(headers ?? {})) {
+    if (key.toLowerCase() === wanted) return String(value)
+  }
+  return ''
+}
+
+/** 取 URL 的主机名；无效地址抛错，由调用方转成 400。 */
+function hostOfUrl(value) {
+  try {
+    return new URL(String(value ?? '')).hostname.toLowerCase()
+  } catch {
+    throw new Error('地址无效，请填写 http/https 下载地址')
+  }
+}
+
+/** 设置里一条站点 Cookie 的条目数组（兼容 v14「只存 Cookie 头」的旧格式）。 */
+function entriesOf(record, host) {
+  if (record === null || typeof record !== 'object') return []
+  if (Array.isArray(record.cookies)) return record.cookies
+  return entriesFromHeader(record.cookie, host)
+}
+
+/** 从 URL 取主机名；不是合法地址时返回 ''（用于「有地址就用，没有就算了」的场合）。 */
+function hostOfUrlIfAny(value) {
+  try {
+    return new URL(String(value ?? '')).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+/** `source` 只是展示用的来源标记，限长避免设置文件被灌入超长字符串。 */
+function normalizeCookieSource(value) {
+  if (typeof value !== 'string') return null
+  const text = value.trim()
+  return text === '' ? null : text.slice(0, 32)
+}
+
 /** 下载任务管理器：唯一的操作入口，路由与工具共用。 */
 class Downloader {
   constructor(options) {
@@ -1938,6 +2014,17 @@ class Downloader {
     this.dohEnabled = options.dohEnabled === true
     this.dohProvider = normalizeDohProvider(options.dohProvider)
     this.githubEnabled = options.githubEnabled === true
+    /** 预设 Referer：主流平台防盗链需要 Referer；用户在 headers 里给了就以用户为准。 */
+    this.refererPresets = options.refererPresets !== false
+    /** 站点 Cookie：用户手动填写后按主机名保存，新建任务时自动带上。 */
+    this.siteCookies = normalizeSiteCookies(options.siteCookies)
+    /** Firefox 配置根目录：默认按平台自动找；给了就只用这些（便携版 / 自定义安装 / 测试）。 */
+    this.firefoxRoots = Array.isArray(options.firefoxRoots) && options.firefoxRoots.length > 0
+      ? options.firefoxRoots.map((item) => String(item)).filter((item) => item !== '')
+      : null
+    /** 浏览器扩展桥：懒启动，端口只在真的要用时才占。 */
+    this.bridgeStateDir = options.bridgeStateDir
+    this.cookieBridge = null
     this.dohAgents = new Map()
     this.tasks = new Map()
     this.reservedNames = new Set()
@@ -1974,11 +2061,438 @@ class Downloader {
     if (typeof path === 'string' && path !== '') this.reservedNames.delete(path)
   }
 
+  /**
+   * 该 URL 该带的站点 Cookie：按域（含父域）、路径、到期逐条筛。
+   *
+   * 没有可用 Cookie 时返回 `null`；有记录但全部过期时返回 `cookie: ''` 与
+   * `expired` 名单，面板/工具可以据此提示「已过期」。
+   */
+  siteCookieFor(url) {
+    let host = ''
+    try {
+      host = new URL(url).hostname.toLowerCase()
+    } catch {
+      return null
+    }
+    const result = cookiesForUrl(this.siteCookies, url)
+    if (result.entries.length === 0) {
+      return result.expired.length === 0
+        ? null
+        : { host, cookie: '', count: 0, source: 'manual', importedAt: 0, expired: result.expired }
+    }
+    const domain = result.entries[0].domain ?? host
+    return {
+      host: domain,
+      cookie: result.header,
+      count: result.entries.length,
+      source: this.siteCookies[domain]?.source ?? 'manual',
+      importedAt: this.siteCookies[domain]?.importedAt ?? 0,
+      expired: result.expired,
+    }
+  }
+
+  /**
+   * 已保存的站点 Cookie 清单：按主机名分组，附带逐条明细（域、路径、状态、到期…）。
+   *
+   * Cookie 值默认**不下发**（`reveal: false`）：面板画列表、算状态都不需要值，
+   * 只有用户点某一条「编辑」时才会用 `getSiteCookie()` 单独取一次。
+   * 列表按一级域（`example.com`）分组，组内按主机名排，子域排在主域后面。
+   */
+  listSiteCookies(options = {}) {
+    const now = Date.now()
+    const reveal = options.reveal === true
+    const sites = Object.entries(this.siteCookies).map(([host, record]) => {
+      const entries = entriesOf(record, host)
+      const described = describeCookieEntries(entries, { host, now, reveal })
+      return {
+        host,
+        group: domainGroupOf(host) ?? host,
+        count: described.length,
+        names: described.map((entry) => entry.name),
+        expired: described.filter((entry) => entry.status === 'expired').map((entry) => entry.name),
+        source: record?.source ?? 'manual',
+        importedAt: record?.importedAt ?? 0,
+        cookies: described,
+      }
+    })
+    // 分组顺序：一级域升序；同一组里主域在前、子域按字母序。
+    sites.sort((left, right) => (left.group === right.group
+      ? (left.host === left.group ? -1 : right.host === right.group ? 1 : left.host.localeCompare(right.host))
+      : left.group.localeCompare(right.group)))
+    return sites
+  }
+
+  /** 单条 Cookie 的完整信息（**带值**）：面板点「编辑」时用。 */
+  getSiteCookie(input = {}) {
+    const host = normalizeCookieHost(input.host ?? '')
+    if (host === null) throw new Error('缺少域名：要改哪一站点的 Cookie')
+    const record = this.siteCookies[host]
+    if (record === undefined) throw new Error(`没有 ${host} 的 Cookie`)
+    const key = String(input.key ?? '')
+    const described = describeCookieEntries(entriesOf(record, host), { host, reveal: true })
+    const entry = described.find((item) => item.key === key)
+    if (entry === undefined) throw new Error('找不到这条 Cookie，可能已经被删除')
+    return { host, group: domainGroupOf(host) ?? host, entry }
+  }
+
+  /**
+   * 改一条 Cookie（面板的「重编辑」）。
+   *
+   * 用 `host + key` 定位，`patch` 里给什么改什么；改名 / 改域 / 改路径之后键变了，
+   * 条目会被搬到新的站点记录下，所以返回里带新的 `host` 与 `key`。
+   */
+  updateSiteCookie(input = {}) {
+    const host = normalizeCookieHost(input.host ?? '')
+    if (host === null) throw new Error('缺少域名：要改哪一站点的 Cookie')
+    const record = this.siteCookies[host]
+    if (record === undefined) throw new Error(`没有 ${host} 的 Cookie`)
+    const key = String(input.key ?? '')
+    const normalized = entriesOf(record, host)
+      .map((entry) => normalizeCookieEntry({ ...entry, domain: entry.domain ?? host }))
+      .filter((entry) => entry !== null)
+    const index = normalized.findIndex((entry) => cookieKey(entry) === key)
+    if (index < 0) throw new Error('找不到这条 Cookie，可能已经被删除')
+    const patch = input.patch !== null && typeof input.patch === 'object' ? input.patch : {}
+    const next = applyCookiePatch(normalized, key, patch)
+    const changed = next[index]
+    const targetHost = normalizeCookieHost(changed.domain ?? '') ?? host
+    // 先从原站点删掉，再把新条目放进它现在该待的站点记录里。
+    const remaining = next.filter((entry, position) => position !== index || targetHost === host)
+    if (targetHost === host) {
+      this.siteCookies[host] = { ...record, cookies: next, count: next.length, importedAt: Date.now() }
+    } else {
+      if (remaining.length === 0) delete this.siteCookies[host]
+      else this.siteCookies[host] = { ...record, cookies: remaining, count: remaining.length, importedAt: Date.now() }
+      const target = this.siteCookies[targetHost]
+      const merged = mergeCookieEntries(entriesOf(target, targetHost), [changed])
+      this.siteCookies[targetHost] = {
+        cookies: merged,
+        count: merged.length,
+        source: target?.source ?? record?.source ?? 'manual',
+        importedAt: Date.now(),
+      }
+    }
+    this.persistSettings()
+    const described = describeCookieEntries(entriesOf(this.siteCookies[targetHost], targetHost), {
+      host: targetHost,
+      now: Date.now(),
+      reveal: true,
+    })
+    const saved = described.find((entry) => entry.key === cookieKey(changed)) ?? described[0] ?? null
+    return {
+      host: targetHost,
+      group: domainGroupOf(targetHost) ?? targetHost,
+      key: saved?.key ?? cookieKey(changed),
+      entry: saved,
+    }
+  }
+
+  /**
+   * 批量删除：`items: [{ host, key }]`。只给 `host` 的项会整站删除。
+   *
+   * 一次调用删多条、只落盘一次；返回删掉的条数与受影响的站点数。
+   */
+  removeSiteCookies(input = {}) {
+    const items = Array.isArray(input.items) ? input.items : []
+    if (items.length === 0) return this.removeSiteCookie(input)
+    let removed = 0
+    const hosts = new Set()
+    for (const item of items) {
+      const host = normalizeCookieHost(item?.host ?? '')
+      if (host === null) continue
+      const record = this.siteCookies[host]
+      if (record === undefined) continue
+      const key = String(item?.key ?? '')
+      hosts.add(host)
+      if (key === '') {
+        removed += Number(record.count) || entriesOf(record, host).length || 1
+        delete this.siteCookies[host]
+        continue
+      }
+      const next = entriesOf(record, host).filter((entry) => cookieKey({ ...entry, domain: entry.domain ?? host }) !== key)
+      removed += 1
+      if (next.length === 0) delete this.siteCookies[host]
+      else this.siteCookies[host] = { ...record, cookies: next, count: next.length, importedAt: Date.now() }
+    }
+    if (removed > 0) this.persistSettings()
+    return { removed, hosts: hosts.size, items: items.length }
+  }
+
+
+  /**
+   * 解析用户粘贴的 Cookie 文本，返回候选条目（不落盘）。
+   *
+   * 域名缺省取 `host`/`domain`，再退到 `url` 的主机名；解析器不猜域，
+   * 猜错的域会把 Cookie 发到别的站点去。
+   */
+  parseSiteCookies(input = {}) {
+    const fallback = normalizeCookieHost(input.host ?? input.domain ?? '')
+      ?? normalizeCookieHost(hostOfUrlIfAny(input.url))
+    const parsed = parseCookieText(input.text)
+    return {
+      host: parsed.entries.find((entry) => typeof entry.domain === 'string')?.domain ?? fallback,
+      entries: parsed.entries,
+      warnings: parsed.warnings,
+    }
+  }
+
+  /**
+   * 保存手动导入的 Cookie（面板「手动填写」与工具的 cookies 工具共用）。
+   *
+   * 输入是粘贴文本（`text`）或已拆好的条目（`entries`）；每条必须有 `name`、`value`，
+   * 域名取条目自己的 `domain`、再退到显式 `host`/`domain`、最后退到 `url` 的主机名。
+   * 同名覆盖旧的、其余保留，所以分几次填同一个站点不会清掉之前填的。
+   */
+  saveSiteCookies(input = {}) {
+    const fallback = normalizeCookieHost(input.host ?? input.domain ?? '')
+      ?? normalizeCookieHost(hostOfUrlIfAny(input.url))
+    let entries = []
+    let warnings = []
+    if (Array.isArray(input.entries)) {
+      entries = mergeCookieEntries([], input.entries)
+    } else {
+      const parsed = parseCookieText(input.text)
+      entries = parsed.entries
+      warnings = parsed.warnings
+    }
+    if (entries.length === 0) {
+      const detail = warnings.length > 0 ? `：${warnings.slice(0, 3).join('；')}` : ''
+      throw new Error(`没有解析出可用的 Cookie${detail}`)
+    }
+    const groups = groupEntriesByDomain(entries, fallback ?? '')
+    if (groups.size === 0) throw new Error('缺少域名：请在域名一栏填写 Cookie 所属的站点')
+    const saved = []
+    for (const [host, list] of groups) {
+      const merged = mergeCookieEntries(entriesOf(this.siteCookies[host], host), list)
+      const header = cookieHeaderValue(merged)
+      if (header === '') continue
+      this.siteCookies[host] = {
+        cookies: merged,
+        source: normalizeCookieSource(input.source) ?? 'manual',
+        count: merged.length,
+        importedAt: Date.now(),
+      }
+      saved.push({ host, count: merged.length, names: merged.map((entry) => entry.name), added: list.length })
+    }
+    if (saved.length === 0) throw new Error('Cookie 值为空，未保存')
+    this.persistSettings()
+    return {
+      saved,
+      hosts: saved.length,
+      total: saved.reduce((sum, item) => sum + item.count, 0),
+      warnings,
+    }
+  }
+
+  /**
+   * 删除一条或整个站点的 Cookie。
+   *
+   * 给 `name` 只删这一条；只给 host/url 删掉整个站点；两者都没有则清空全部。
+   */
+  removeSiteCookie(input = {}) {
+    const host = normalizeCookieHost(input.host ?? '') ?? normalizeCookieHost(hostOfUrlIfAny(input.url))
+    const name = typeof input.name === 'string' ? input.name.trim() : ''
+    if (host === null) {
+      if (name !== '') throw new Error('删除单条 Cookie 需要给出域名')
+      const removed = Object.keys(this.siteCookies).length
+      this.siteCookies = {}
+      this.persistSettings()
+      return { removed, host: '', name: '' }
+    }
+    const record = this.siteCookies[host]
+    if (record === undefined) return { removed: 0, host, name }
+    if (name === '') {
+      delete this.siteCookies[host]
+      this.persistSettings()
+      return { removed: Number(record.count) || entriesOf(record, host).length || 1, host, name: '' }
+    }
+    const remaining = removeCookieEntry(entriesOf(record, host), name)
+    if (remaining.length === 0) delete this.siteCookies[host]
+    else {
+      this.siteCookies[host] = {
+        ...record,
+        cookies: remaining,
+        count: remaining.length,
+        importedAt: Date.now(),
+      }
+    }
+    this.persistSettings()
+    return { removed: 1, host, name }
+  }
+
+  /** 清除某个主机的站点 Cookie；传空串清空全部。 */
+  clearSiteCookies(host) {
+    const key = String(host ?? '').trim().toLowerCase()
+    if (key === '') {
+      const count = Object.keys(this.siteCookies).length
+      this.siteCookies = {}
+      this.persistSettings()
+      return count
+    }
+    const existed = this.siteCookies[key] !== undefined
+    delete this.siteCookies[key]
+    this.persistSettings()
+    return existed ? 1 : 0
+  }
+
+  // ---- Firefox：直接读 cookies.sqlite（明文，不需要扩展） ----
+
+  /**
+   * 列出本机 Firefox 配置（条数/会话数/能否读）。
+   *
+   * 只回 `id`、配置名与条数，**不回路径**：面板只需要一个稳定的 id，
+   * 读取时 Host 现扫一次自己找目录。
+   */
+  async listFirefoxProfiles() {
+    const profiles = await scanFirefoxProfiles(this.firefoxRoots === null ? {} : { roots: this.firefoxRoots })
+    return {
+      profiles: profiles.map((item) => ({
+        id: item.id,
+        profile: item.profile,
+        default: item.default,
+        cookies: item.cookies,
+        session: item.session,
+        readable: item.readable,
+        error: item.error,
+      })),
+    }
+  }
+
+  /**
+   * 读一个 Firefox 配置并按域名过滤后落盘。
+   *
+   * `domains` 为空 = 全部；给了就只导这些站点（含它们的子域）。走的是同一条
+   * `saveSiteCookies()`，所以「同名/同键覆盖、其余保留」的语义与手动导入一致。
+   * 给了域名时顺带对前 5 个域名各探一次，分辨「没登录」与「防盗链」。
+   */
+  async importFirefoxCookies(input = {}) {
+    const wantedId = String(input.id ?? '').trim()
+    if (wantedId === '') throw new Error('没有指定要读取的 Firefox 配置')
+    const profiles = await scanFirefoxProfiles(this.firefoxRoots === null ? {} : { roots: this.firefoxRoots })
+    const profile = profiles.find((item) => item.id === wantedId)
+    if (profile === undefined) {
+      throw new Error(`没找到配置「${wantedId}」：Firefox 可能刚被卸载，或配置目录改了名字，重新扫描一次再试`)
+    }
+    const { entries, total, skipped } = await readFirefoxCookies(profile)
+    if (entries.length === 0) {
+      throw new Error('这个 Firefox 配置里没有可导入的 Cookie：先在 Firefox 里登录一次，再回来点导入')
+    }
+    const domains = normalizeDomains(input.domains)
+    const selected = domains.length === 0
+      ? entries
+      : entries.filter((entry) => domains.some((host) => entry.domain === host || entry.domain.endsWith(`.${host}`)))
+    if (selected.length === 0) throw new Error('填的域名里没有 Cookie：确认站点名写对（不要带 https:// 或路径）')
+    const stored = this.saveSiteCookies({ entries: selected, source: 'browser' })
+    const checks = domains.length === 0 || input.verify === false ? [] : await this.probeBridgeHosts(domains)
+    return {
+      ...stored,
+      source: { browser: 'Firefox', profile: profile.profile },
+      total,
+      skipped,
+      imported: selected.length,
+      checks,
+    }
+  }
+
+  // ---- 浏览器扩展桥（从日常浏览器导入登录态） ----
+
+  /**
+   * 懒启动回环接收器。
+   *
+   * 只有面板要看状态、或真的点导入时才占用 127.0.0.1 的端口；插件平时不监听。
+   */
+  cookieBridgeInstance() {
+    if (this.cookieBridge !== null) return this.cookieBridge
+    this.cookieBridge = createCookieBridge({
+      stateDir: this.bridgeStateDir,
+      extensionIds: BRIDGE_EXTENSION_IDS,
+      onCookies: (entries, job) => this.handleBridgeCookies(entries, job),
+    })
+    return this.cookieBridge
+  }
+
+  /** 面板用：端口、是否连上、可勾选的站点清单、扩展目录。**不回 token**。 */
+  async bridgeStatus() {
+    const status = await this.cookieBridgeInstance().status()
+    return { ...status, extensionPath: BRIDGE_EXTENSION_PATH }
+  }
+
+  /** 让扩展重新推一次站点清单（面板「读取」）。 */
+  async refreshBridgeIndex() {
+    return this.cookieBridgeInstance().refreshIndex()
+  }
+
+  /**
+   * 从扩展推来的快照里导入选中的站点。
+   *
+   * 不再向扩展要数据：整份快照在扩展连上（或点「读取」）时就推过来了，
+   * 这一步只在 Host 本地挑条目、落盘，所以是即时的，浏览器关掉也能导。
+   * `dryRun` 只统计条数、不落盘；`verify` 默认对选中的域名各探测一次，
+   * 当场分辨「是没登录还是防盗链」，省得拿死 Cookie 去下大文件。
+   */
+  async importFromBridge(input = {}) {
+    const domains = normalizeDomains(input.domains)
+    const bridge = this.cookieBridgeInstance()
+    const report = await bridge.importCookies({
+      domains,
+      dryRun: input.dryRun === true,
+      verify: input.verify !== false,
+    })
+    if (report?.ok !== true) throw new Error(report?.error ?? '导入失败')
+    return report
+  }
+
+  /**
+   * 扩展推来的快照里选中的条目落盘（由回环接收器在后台调用）。
+   *
+   * 这里拿到的已经是浏览器解好的明文；保存走 `saveSiteCookies()`，所以
+   * 「同名/同键覆盖、其余保留」的语义和手动导入一致。
+   */
+  async handleBridgeCookies(entries, job = {}) {
+    const hosts = summarizeCookieHosts(entries)
+    if (job.dryRun === true) return { kind: 'dryRun', hosts }
+    if (entries.length === 0) {
+      throw new Error('快照里没有这些站点的 Cookie：确认站点已登录，或点「读取」再试')
+    }
+    const stored = this.saveSiteCookies({ entries, source: 'browser' })
+    const domains = Array.isArray(job.domains) ? job.domains : []
+    const checks = job.verify === false ? [] : await this.probeBridgeHosts(domains)
+    return { kind: 'import', ...stored, checks }
+  }
+
+  /**
+   * 导入后验一下：对填了域名的站点各发一次 HEAD。
+   *
+   * 只探用户明确列出的域名（最多 5 个），全部域名导入时不探——那会把几十个
+   * 站点挨个敲一遍。200 说明 Cookie 至少没被踢；401/403 往往是 Cookie 失效
+   * 或防盗链，面板会照实显示。
+   */
+  async probeBridgeHosts(domains) {
+    const list = (Array.isArray(domains) ? domains : []).slice(0, 5)
+    const checks = []
+    for (const host of list) {
+      const header = cookiesForUrl(this.siteCookies, `https://${host}/`).header
+      if (header === '') {
+        checks.push({ host, ok: false, status: 0, error: '没有可发送的 Cookie' })
+        continue
+      }
+      try {
+        const result = await probe(`https://${host}/`, AbortSignal.timeout(15_000), { cookie: header })
+        checks.push({ host, ok: true, status: 200, finalUrl: result?.finalUrl ?? '' })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        checks.push({ host, ok: false, status: httpStatusOf(error) ?? 0, error: message })
+      }
+    }
+    return checks
+  }
+
   activeCount() {
     let count = 0
     for (const task of this.tasks.values()) if (task.active) count += 1
     return count
   }
+
 
   /** 当前实际生效的连接预算（设备高负载时低于用户设定值）。 */
   get effectiveConnections() {
@@ -2152,6 +2666,8 @@ class Downloader {
       )
     }
     if (input.githubEnabled !== undefined) this.githubEnabled = Boolean(input.githubEnabled)
+    if (input.refererPresets !== undefined) this.refererPresets = Boolean(input.refererPresets)
+    if (input.siteCookies !== undefined) this.siteCookies = normalizeSiteCookies(input.siteCookies)
     if (input.stallWatchdog !== undefined) this.stallWatchdog = Boolean(input.stallWatchdog)
     if (stallSeconds !== null) {
       this.stallWindowSec = stallSeconds
@@ -2176,6 +2692,8 @@ class Downloader {
       dohEnabled: this.dohEnabled,
       dohProvider: this.dohProvider,
       githubEnabled: this.githubEnabled,
+      refererPresets: this.refererPresets,
+      siteCookieHosts: Object.keys(this.siteCookies),
       stallWatchdog: this.stallWatchdog,
       stallWindowSec: this.stallWindowSec,
       persisted,
@@ -2203,12 +2721,22 @@ class Downloader {
         dohEnabled: this.dohEnabled,
         dohProvider: this.dohProvider,
         githubEnabled: this.githubEnabled,
+        refererPresets: this.refererPresets,
+        siteCookies: this.siteCookies,
         stallWatchdog: this.stallWatchdog,
         stallWindowSec: this.stallWindowSec,
       }, null, 2)
       const temporary = `${this.settingsPath}.tmp`
       writeFileSync(temporary, payload)
       renameSync(temporary, this.settingsPath)
+      // 设置文件里可能有手动导入的站点 Cookie：POSIX 上收紧到仅本人可读。
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(this.settingsPath, 0o600)
+        } catch {
+          /* 文件系统不支持权限位时忽略 */
+        }
+      }
       this.settingsPersistError = ''
       return true
     } catch (error) {
@@ -2348,6 +2876,19 @@ class Downloader {
         headers = { ...headers, ...resolved.headers }
       }
     }
+    // 预设 Referer 先补，站点 Cookie 后补：两者都只在用户没显式给的时候生效。
+    // 头名统一用小写，与 sanitizeHeaders 的输出一致，避免同一个头出现两种大小写。
+    if (this.refererPresets) {
+      const withPreset = withPresetReferer(headers, urls[0])
+      const presetKey = Object.keys(withPreset).find((key) => key.toLowerCase() === 'referer')
+      if (presetKey !== undefined && headerValue(headers, 'referer') === '') {
+        headers = { ...headers, referer: withPreset[presetKey] }
+      }
+    }
+    if (headerValue(headers, 'cookie') === '') {
+      const stored = this.siteCookieFor(urls[0])
+      if (stored !== null && stored.cookie !== '') headers = { ...headers, cookie: stored.cookie }
+    }
     const directory = typeof request.directory === 'string' && request.directory.trim() !== ''
       ? resolve(request.directory.trim())
       : this.root
@@ -2421,6 +2962,9 @@ class Downloader {
     this.persistTasks()
     if (this.persistTimer !== null) clearInterval(this.persistTimer)
     this.resourceSampler.stop()
+    // 回环接收器必须关掉：插件重载后旧端口不能继续接着跑。
+    this.cookieBridge?.dispose()
+    this.cookieBridge = null
     for (const task of this.tasks.values()) task.dispose()
     this.tasks.clear()
     // DoH 的 undici Agent 持有 keep-alive 连接池，插件重载前必须关掉。
@@ -2601,7 +3145,7 @@ function makeTool(manager) {
   return {
     name: 'downloader',
     description:
-      '多线程（HTTP Range 分片）文件下载器，下载到 dsh Host 本机磁盘。action=add 需要 url，可选 directory/filename/threads；action=list 返回任务与进度（limit 默认 20，visibleInUi 表示是否在面板显示），任务带 remainingBytes 与 etaSeconds（预估剩余秒数）；用返回的 id 执行 pause/resume/cancel/remove；clean 清空已结束任务。下载在 Host 后台继续，不需要等待——不要反复 list 轮询；要等完成时用 list 的 waitSeconds（0..300，任务结束或超时后返回一次）或只查单个 id。小于静默阈值且开关开启时任务静默完成，不出现在面板和对话条，但工具 list 仍可见；需要强制显示时传 forceDisplay=true。可用 singleThread 指定单连接/分片；可选 doh=true 走 DoH 解析、github=true 把 GitHub Release 直链换成 API 资产链接；用户手动下载始终显示并多线程；其余下载由 Agent 控制或受阈值约束。并发上限 = 并发任务数 × 单任务线程数，全局连接数由用户设置（默认 16，范围 1..64），Agent 指定的 threads 同样受此约束。设备高负载时实际并发会被自动压低；同一站点的并发与聚合限速由站点风控策略单独控制（403/429/503/567 后自动降档），这两项都在用户设置里，Agent 无法关闭。自动模式下的并发会在下载过程中爬升：起步按大小阶梯（4/6/8），若每条连接都被限速、全局预算有空闲，就每 3 秒（起步阶段 1.2 秒）切出一段剩余区间加一条连接（每次最多 2 条），最多 8 条；先跑完的分片交还的连接会被立刻填上，收尾阶段也保持满并发（所以分片条数可能多于 8，但同时在用的连接不会超过 8）。已下载的字节原地保留，不需要重下。',
+      '多线程（HTTP Range 分片）文件下载器，下载到 dsh Host 本机磁盘。action=add 需要 url，可选 directory/filename/threads；action=list 返回任务与进度（limit 默认 20，visibleInUi 表示是否在面板显示），任务带 remainingBytes 与 etaSeconds（预估剩余秒数）；用返回的 id 执行 pause/resume/cancel/remove；clean 清空已结束任务。下载在 Host 后台继续，不需要等待——不要反复 list 轮询；要等完成时用 list 的 waitSeconds（0..300，任务结束或超时后返回一次）或只查单个 id。小于静默阈值且开关开启时任务静默完成，不出现在面板和对话条，但工具 list 仍可见；需要强制显示时传 forceDisplay=true。可用 singleThread 指定单连接/分片；可选 doh=true 走 DoH 解析、github=true 把 GitHub Release 直链换成 API 资产链接；需要登录态的链接先用 cookies 工具（或面板「Cookie 管理」，可用「从浏览器导入」的扩展桥把日常浏览器的登录态搬进来）导入该站点的 Cookie，之后新建的任务会自动带上。GitHub / SourceForge / Google Drive / OneDrive / 百度网盘 / 腾讯云 COS / 阿里云 OSS / 123 云盘 / 蓝奏云 / MediaFire / MEGA / B 站 / Hugging Face 等主流平台在未显式给 Referer 时会自动补预设 Referer。用户手动下载始终显示并多线程；其余下载由 Agent 控制或受阈值约束。并发上限 = 并发任务数 × 单任务线程数，全局连接数由用户设置（默认 16，范围 1..128），Agent 指定的 threads 同样受此约束。设备高负载时实际并发会被自动压低；同一站点的并发与聚合限速由站点风控策略单独控制（403/429/503/567 后自动降档），这两项都在用户设置里，Agent 无法关闭。自动模式下的并发会在下载过程中爬升：起步按大小阶梯（4/6/8），若每条连接都被限速、全局预算有空闲，就每 3 秒（起步阶段 1.2 秒）切出一段剩余区间加一条连接（每次最多 2 条），最多 8 条；先跑完的分片交还的连接会被立刻填上，收尾阶段也保持满并发（所以分片条数可能多于 8，但同时在用的连接不会超过 8）。已下载的字节原地保留，不需要重下。',
     parameters: TOOL_PARAMETERS,
     output: {
       schema: {
@@ -2612,6 +3156,7 @@ function makeTool(manager) {
           action: { type: 'string' },
           task: TASK_SCHEMA,
           tasks: { type: 'array', items: TASK_SCHEMA },
+          error: { type: 'string' },
           total: { type: 'integer' },
           waitedSeconds: { type: 'integer' },
           timedOut: { type: 'boolean' },
@@ -2934,7 +3479,21 @@ function makeProbeTool(manager) {
   }
 }
 
-function makeRoutes(manager) {
+function makeRoutes(manager, options = {}) {
+  /**
+   * 原生目录选择由 DSH 的 `ctx.directoryPicker` 提供：桌面壳是系统对话框，
+   * 纯 Web 部署可能只有 browse 能力。插件不再自带 picker.exe / zenity 调用。
+   */
+  const pickerCapability = () => {
+    const picker = typeof options.picker === 'function' ? options.picker() : null
+    if (picker === null || picker === undefined || typeof picker.capability !== 'function') return null
+    try {
+      const capability = picker.capability()
+      return capability !== null && typeof capability === 'object' ? capability : null
+    } catch {
+      return null
+    }
+  }
   const guard = (request, response) => {
     if (isTrustedRequest(request)) return true
     writeJson(response, 403, { ok: false, error: 'forbidden' })
@@ -2982,6 +3541,9 @@ function makeRoutes(manager) {
           dohEnabled: manager.dohEnabled,
           dohProvider: manager.dohProvider,
           githubEnabled: manager.githubEnabled,
+          refererPresets: manager.refererPresets,
+          siteCookieHosts: Object.keys(manager.siteCookies),
+          platform: process.platform,
           stallWatchdog: manager.stallWatchdog,
           stallWindowSec: manager.stallWindowSec,
           settingsPath: manager.settingsPath,
@@ -3053,36 +3615,186 @@ function makeRoutes(manager) {
         if (!guard(request, response) || !requireJson(request, response)) return
         try {
           const body = await readJsonBody(request, 8 * 1024)
-          const dialog = await electronDialog()
-          const helper = process.platform === 'win32' && existsSync(NATIVE_PICKER)
-          const native = dialog !== null || helper || process.platform === 'darwin' || process.platform === 'linux'
-          if (body.probe === true) {
-            writeJson(response, 200, { ok: true, native, electron: dialog !== null, helper, platform: process.platform })
+          const capability = pickerCapability()
+          const native = capability !== null && capability.kind === 'native' && typeof capability.pick === 'function'
+          // probe=true 只问能力、不弹任何界面：面板据此决定显示按钮还是「请直接输入路径」。
+          if (body.probe === true || !native) {
+            writeJson(response, 200, {
+              ok: true,
+              available: native,
+              mode: capability === null ? null : String(capability.kind ?? ''),
+              platform: process.platform,
+            })
             return
           }
-          const title = typeof body.title === 'string' && body.title.trim() !== '' ? body.title.trim().slice(0, 80) : '选择下载目录'
-          if (!native) {
-            writeJson(response, 200, { ok: true, native: false, path: null })
-            return
-          }
-          const initial = typeof body.initial === 'string' ? body.initial : ''
-          const picked = await pickNativeDirectory(title, initial)
-          writeJson(response, 200, { ok: true, native: true, path: picked ?? null })
+          const picked = await capability.pick(AbortSignal.timeout(10 * 60 * 1000))
+          writeJson(response, 200, { ok: true, available: true, mode: 'native', path: typeof picked === 'string' ? picked : null })
         } catch (error) {
           // 选择器本身失败要如实报告，不能伪装成「用户取消」。
-          writeJson(response, 200, { ok: false, native: false, path: null, error: error instanceof Error ? error.message : String(error) })
+          writeJson(response, 200, {
+            ok: false,
+            available: false,
+            mode: null,
+            path: null,
+            error: error instanceof Error ? error.message : String(error),
+          })
         }
       },
     },
     {
       kind: 'exact',
-      path: `${API_PREFIX}/browse`,
+      path: `${API_PREFIX}/cookies/list`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
+        if (!guard(request, response) || !requireJson(request, response)) return
+        // 默认只给域名 / 名字 / 条数 / 状态，Cookie 值不出 Host（reveal 仅供设置页排查用）。
+        let body = {}
+        try {
+          body = await readJsonBody(request, 4 * 1024)
+        } catch {
+          body = {}
+        }
+        writeJson(response, 200, { ok: true, sites: manager.listSiteCookies({ reveal: body?.reveal === true }) })
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cookies/get`,
       handler: async (request, response) => {
         if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
         if (!guard(request, response) || !requireJson(request, response)) return
         try {
           const body = await readJsonBody(request, 8 * 1024)
-          writeJson(response, 200, { ok: true, ...(await browseDirectory(body.path)) })
+          writeJson(response, 200, { ok: true, ...manager.getSiteCookie(body) })
+        } catch (error) {
+          writeJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cookies/update`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
+        if (!guard(request, response) || !requireJson(request, response)) return
+        try {
+          const body = await readJsonBody(request, 64 * 1024)
+          writeJson(response, 200, { ok: true, ...manager.updateSiteCookie(body) })
+        } catch (error) {
+          writeJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cookies/firefox/scan`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
+        if (!guard(request, response)) return
+        try {
+          writeJson(response, 200, { ok: true, ...(await manager.listFirefoxProfiles()) })
+        } catch (error) {
+          writeJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cookies/firefox/import`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
+        if (!guard(request, response) || !requireJson(request, response)) return
+        try {
+          const body = await readJsonBody(request, 16 * 1024)
+          writeJson(response, 200, { ok: true, ...(await manager.importFirefoxCookies(body ?? {})) })
+        } catch (error) {
+          writeJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cookies/bridge/status`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
+        if (!guard(request, response)) return
+        try {
+          writeJson(response, 200, { ok: true, ...(await manager.bridgeStatus()) })
+        } catch (error) {
+          writeJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cookies/bridge/refresh`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
+        if (!guard(request, response)) return
+        try {
+          writeJson(response, 200, { ok: true, ...(await manager.refreshBridgeIndex()) })
+        } catch (error) {
+          writeJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cookies/bridge/import`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
+        if (!guard(request, response) || !requireJson(request, response)) return
+        try {
+          const body = await readJsonBody(request, 16 * 1024)
+          writeJson(response, 200, { ok: true, ...(await manager.importFromBridge(body ?? {})) })
+        } catch (error) {
+          writeJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cookies/parse`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
+        if (!guard(request, response) || !requireJson(request, response)) return
+        try {
+          const body = await readJsonBody(request, 256 * 1024)
+          const parsed = manager.parseSiteCookies(body)
+          writeJson(response, 200, { ok: true, ...parsed })
+        } catch (error) {
+          writeJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cookies/save`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
+        if (!guard(request, response) || !requireJson(request, response)) return
+        try {
+          const body = await readJsonBody(request, 256 * 1024)
+          const result = manager.saveSiteCookies(body)
+          writeJson(response, 200, { ok: true, ...result })
+        } catch (error) {
+          writeJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        }
+      },
+    },
+    {
+      kind: 'exact',
+      path: `${API_PREFIX}/cookies/remove`,
+      handler: async (request, response) => {
+        if (request.method !== 'POST') return writeJson(response, 405, { ok: false, error: 'method-not-allowed' })
+        if (!guard(request, response) || !requireJson(request, response)) return
+        try {
+          const body = await readJsonBody(request, 128 * 1024)
+          // `items` 是面板的批量删除（一次多条 / 多站），没有它就走单条/整站的旧语义。
+          const result = Array.isArray(body?.items) && body.items.length > 0
+            ? manager.removeSiteCookies(body)
+            : manager.removeSiteCookie(body ?? {})
+          writeJson(response, 200, { ok: true, ...result })
         } catch (error) {
           writeJson(response, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
         }
@@ -3108,9 +3820,152 @@ function makeRoutes(manager) {
 
 export const inject = ['tools', 'webServer']
 
+/** cookies 工具的参数：一个 action 覆盖保存 / 列出 / 删除。 */
+const COOKIES_TOOL_PARAMETERS = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    action: {
+      type: 'string',
+      enum: ['save', 'list', 'remove'],
+      description:
+        'save 保存 Cookie（之后同域名的下载任务自动带上）；list 列出已保存的域名与 Cookie 名（不含值）；remove 删除一条或整个站点。',
+    },
+    url: { type: 'string', description: 'save/remove 时用来推断域名；也可以直接给 host。' },
+    host: { type: 'string', description: 'Cookie 所属域名，如 example.com；缺省用 url 的主机名。' },
+    text: {
+      type: 'string',
+      description:
+        'save 时粘贴的 Cookie 文本：`name=value; name2=value2`、每行一个、DevTools 表格（Tab 分隔，第三列是域名）、`Set-Cookie: ...`、JSON，或「名称/内容/域/路径/发送/可供脚本使用/已创建/到期」这种单条表单。',
+    },
+    entries: {
+      type: 'array',
+      description: 'save 时已拆好的条目；每条必须给 name 与 value，其余字段可选。',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          name: { type: 'string', description: 'Cookie 名（必填）' },
+          value: { type: 'string', description: 'Cookie 值（必填）' },
+          domain: { type: 'string', description: '所属域名；省略则用 host/url 的主机名' },
+          path: { type: 'string', description: '路径，默认 /' },
+          hostOnly: { type: 'boolean', description: 'true = 仅限相同站点（默认）；false = 包含子域' },
+          httpOnly: { type: 'boolean', description: '是否是 HttpOnly（只影响展示，下载器照样会带）' },
+          createdAt: { type: 'integer', description: '创建时间（毫秒时间戳，可选）' },
+          expiresAt: { type: 'integer', description: '到期时间（毫秒时间戳，可选；过期后不再发送）' },
+        },
+        required: ['name', 'value'],
+      },
+    },
+    name: { type: 'string', description: 'remove 时只删这一条 Cookie；省略则删掉整个站点。' },
+  },
+  required: ['action'],
+}
+
+/** 已保存站点的对外形状（不含 Cookie 值）。 */
+const SITE_COOKIE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    host: { type: 'string' },
+    count: { type: 'integer' },
+    names: { type: 'array', items: { type: 'string' } },
+    expired: { type: 'array', items: { type: 'string' } },
+    source: { type: 'string' },
+    importedAt: { type: 'integer' },
+  },
+}
+
+/** cookies 工具的输出形状：多给的字段会被 DSH 判 invalid output，所以逐个声明。 */
+const COOKIES_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ok: { type: 'boolean' },
+    action: { type: 'string' },
+    sites: { type: 'array', items: SITE_COOKIE_SCHEMA },
+    saved: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          host: { type: 'string' },
+          count: { type: 'integer' },
+          added: { type: 'integer' },
+          names: { type: 'array', items: { type: 'string' } },
+        },
+      },
+    },
+    hosts: { type: 'integer' },
+    total: { type: 'integer' },
+    removed: { type: 'integer' },
+    host: { type: 'string' },
+    name: { type: 'string' },
+    warnings: { type: 'array', items: { type: 'string' } },
+    error: { type: 'string' },
+  },
+}
+
+function makeCookiesTool(manager) {
+  return {
+    name: 'cookies',
+    description:
+      '手动导入站点 Cookie（浏览器把 Cookie 加密存盘，插件读不到，所以由用户提供）。三种来源：' +
+      '① 用户贴文本 → action=save，text 支持 Cookie 头 / 每行一个 / DevTools 表格 / JSON / 「名称 内容 域」表单；' +
+      '② 用户发截图 → 你自己看图把内容读成文本（或条目）后交给 action=save，本插件不做 OCR；' +
+      '③ 用户逐项口述（名称、内容、域，可选路径/发送/HttpOnly/创建/到期）→ 直接 action=save 传 entries。' +
+      '域名必填：可给 host，或给 url 让 Host 取主机名。保存后同域名的 downloader 任务自动带上该 Cookie（用户显式在 headers 给 Cookie 时以用户为准）；' +
+      '同名 Cookie 覆盖旧的、其余保留，所以分几次填同一个站点不会清掉之前填的。action=list 只看名单（不含值），action=remove 删除一条或整个站点。' +
+      '从图片转写时，0/O、1/l/I、长串中的大小写容易看错：拿不准的条目先与用户核对再保存。',
+    parameters: COOKIES_TOOL_PARAMETERS,
+    output: {
+      schema: COOKIES_OUTPUT_SCHEMA,
+      render: (_args, value) => toolText(JSON.stringify(value, null, 2)),
+    },
+    async execute(args) {
+      const input = args ?? {}
+      try {
+        switch (input.action) {
+          case 'save': {
+            const result = manager.saveSiteCookies({
+              url: input.url,
+              host: input.host,
+              text: input.text,
+              entries: input.entries,
+              source: 'agent',
+            })
+            return { ok: true, action: 'save', ...result }
+          }
+          case 'list': {
+            // 工具输出保持精简：只给站点与名字，逐条明细留给面板（值本来就不出 Host）。
+            const sites = manager.listSiteCookies().map((site) => ({
+              host: site.host,
+              count: site.count,
+              names: site.names,
+              expired: site.expired,
+              source: site.source,
+              importedAt: site.importedAt,
+            }))
+            return { ok: true, action: 'list', sites }
+          }
+          case 'remove': {
+            const result = manager.removeSiteCookie({ host: input.host, url: input.url, name: input.name })
+            return { ok: true, action: 'remove', ...result }
+          }
+          default:
+            throw new Error(`未知 action：${String(input.action)}`)
+        }
+      } catch (error) {
+        return { ok: false, action: String(input.action ?? ''), error: error instanceof Error ? error.message : String(error) }
+      }
+    },
+  }
+}
+
 /** 每次模型请求注入的简短公告；工具被 restrict 隐藏时自动消失。 */
 const TOOL_GUIDANCE =
-  '多线程下载器：需要把 http/https 文件下载到这台机器时，使用 downloader 工具（action=add 新建，list 查看进度，pause/resume 断点续传，cancel/remove 清理）。下载在 Host 后台进行，不必等待完成——不要反复调用 list 轮询；确实要等结果时用 list 的 waitSeconds（最多 300 秒，任务结束或超时后返回一次），或在需要时看一次任务上的 etaSeconds 预估剩余秒数。支持自定义请求头（Cookie/Referer/Authorization）、镜像回退、批量 URL、多算法校验、分片重试与全局限速；可选 DoH 解析与 GitHub 资产解析；小于静默阈值（默认 16 MB，可关闭，关闭后显示全部任务）的文件静默下载，不在面板和对话中显示；达到阈值的任务显示进度曲线；小于单线程阈值（默认 4 MB）的文件单连接下载，更大文件按大小自动 4/6/8 条连接（可显式指定 threads），运行中若每条连接都被限速，并发会自动爬升到最多 8 条并在收尾时保持满并发（先跑完的分片把连接交还给还长的剩余区间；已下载字节保留，不必为提速重建任务）。续传前与收尾都会用 ETag/Last-Modified 指纹复核，分片请求带 If-Range，远端换版本会自动从头重下。连接半死却还在涓流时会由停滞看门狗换一组连接（不消耗重试预算），任务会带上 stallNote；两次仍极慢则标记 slow 并继续下，不会失败——遇到这种情况不必取消重建。并发上限 = 并发任务数 × 单任务线程数，全局连接数由用户设置（默认 16，范围 1..64），Agent 指定的线程数同样受此约束、无法绕过；Host 还会按设备 CPU/内存负载自动收缩并发，并对触发风控的站点按站点降并发、加聚合限速（不同站点互不影响）。用户手动下载（面板填 URL/目录/线程）始终显示并多线程；其余下载视为 Agent 任务，受静默/单线程阈值约束，Agent 自主模式下可由 Agent 指定线程策略。本机 DNS 被污染或怀疑解析异常时，用同插件提供的 doh_lookup 直接走 DoH 解析（name 必填，type=both 同时取 A/AAAA，provider 可选）；下载前想确认大小、是否支持 Range、ETag 与 403 原因时用 http_probe（只发 HEAD/1 字节 Range，不下载正文）。这两个工具与 downloader 任务独立，不占连接配额。完整用法见 skill multithread-downloader。'
+  '多线程下载器：需要把 http/https 文件下载到这台机器时，使用 downloader 工具（action=add 新建，list 查看进度，pause/resume 断点续传，cancel/remove 清理）。下载在 Host 后台进行，不必等待完成——不要反复调用 list 轮询；确实要等结果时用 list 的 waitSeconds（最多 300 秒，任务结束或超时后返回一次），或在需要时看一次任务上的 etaSeconds 预估剩余秒数。支持自定义请求头（Cookie/Referer/Authorization）、镜像回退、批量 URL、多算法校验、分片重试与全局限速；可选 DoH 解析与 GitHub 资产解析；需要登录态才能下载的链接，先用同插件的 cookies 工具（或面板「Cookie 管理」）手动导入该站点的 Cookie，之后新建的任务会自动带上；GitHub / SourceForge / Google Drive / OneDrive / 百度网盘 / 腾讯云 COS / 阿里云 OSS / 123 云盘 / 蓝奏云 / MediaFire / MEGA / B 站 / Hugging Face 等主流平台会自动补预设 Referer；小于静默阈值（默认 16 MB，可关闭，关闭后显示全部任务）的文件静默下载，不在面板和对话中显示；达到阈值的任务显示进度曲线；小于单线程阈值（默认 4 MB）的文件单连接下载，更大文件按大小自动 4/6/8 条连接（可显式指定 threads），运行中若每条连接都被限速，并发会自动爬升到最多 8 条并在收尾时保持满并发（先跑完的分片把连接交还给还长的剩余区间；已下载字节保留，不必为提速重建任务）。续传前与收尾都会用 ETag/Last-Modified 指纹复核，分片请求带 If-Range，远端换版本会自动从头重下。连接半死却还在涓流时会由停滞看门狗换一组连接（不消耗重试预算），任务会带上 stallNote；两次仍极慢则标记 slow 并继续下，不会失败——遇到这种情况不必取消重建。并发上限 = 并发任务数 × 单任务线程数，全局连接数由用户设置（默认 16，范围 1..128），Agent 指定的线程数同样受此约束、无法绕过；Host 还会按设备 CPU/内存负载自动收缩并发，并对触发风控的站点按站点降并发、加聚合限速（不同站点互不影响）。用户手动下载（面板填 URL/目录/线程）始终显示并多线程；其余下载视为 Agent 任务，受静默/单线程阈值约束，Agent 自主模式下可由 Agent 指定线程策略。本机 DNS 被污染或怀疑解析异常时，用同插件提供的 doh_lookup 直接走 DoH 解析（name 必填，type=both 同时取 A/AAAA，provider 可选）；下载前想确认大小、是否支持 Range、ETag 与 403 原因时用 http_probe（只发 HEAD/1 字节 Range，不下载正文）。这两个工具与 downloader 任务独立，不占连接配额。用户把 Cookie 以文本或截图发给你时，用 cookies 工具的 save 导入（截图由你自己读成文字再交给 save，本插件不做 OCR；域名必填）。完整用法见 skill multithread-downloader。'
 
 /** 注册给所有会话的技能正文（按需加载，不占常驻提示）。 */
 const SKILL_CONTENT = `# 多线程下载器（downloader）
@@ -3128,11 +3983,13 @@ const SKILL_CONTENT = `# 多线程下载器（downloader）
 ### action=add
 
 - \`url\` 必填，只支持 http/https。
-- \`directory\` 可选，Host 本机绝对路径；省略则用插件默认目录（Known Folder / 用户 Downloads）。面板里点“选择…”：Electron 桌面环境使用系统原生目录对话框（标题“选择下载目录”）；其他环境使用插件内目录浏览器（同样标题，支持面包屑与选择当前目录）。
+- \`directory\` 可选，Host 本机绝对路径；省略则用插件默认目录（Windows 的“下载” Known Folder / Linux 的 XDG 下载目录 / 用户 Downloads）。面板的“选择…”调用 DSH 自带的目录选择能力；**没有原生选择器的 Linux 环境会提示「无可用目录选择器，请直接输入下载路径」**，此时把绝对路径直接填进目录输入框即可。
 - \`filename\` 可选，只写文件名，不要带路径分隔符。
 - \`threads\` 可选，1..16；省略时按大小自动（<32 MB 4 条、<256 MB 6 条、更大 8 条，可被 autoThreads 关闭），显式给出则固定；服务器不支持 Range 时自动回退单连接。所有任务共享并发限制数（默认 16，= 任务数 × 线程数），超出部分排队，Agent 无法绕过。
 - 并发会在下载中**爬升**（自动模式）：每条连接都被限速、且全局预算有空闲时，起步阶段每 1.2 秒、之后每 3 秒把一个分片的剩余区间对半切开、多起一条连接（每次最多 2 条），最多 8 条同时在用（显式指定 threads 时不爬升）。先跑完的分片会把连接交还回来，那一刻立刻把还长的剩余区间切一段给它，所以收尾阶段也是满并发（分片条数可能多于 8，连接数不会）。已下载字节原地保留，不会重下——所以**不需要**为提速而取消重建任务。
 - \`headers\` 可选对象：Cookie / Referer / Authorization 等；遇到 401/403 必须提供。
+- 站点 Cookie：任务会自动带上与 URL 同域（含父域）的已保存 Cookie，\`headers.Cookie\` 显式给了就优先用它。导入用 \`cookies\` 工具或面板「Cookie 管理」。
+- 预设 Referer：GitHub、SourceForge、Google Drive、OneDrive、百度网盘、腾讯云 COS、阿里云 OSS、123 云盘、蓝奏云、MediaFire、MEGA、B 站、Hugging Face 等平台在未显式给 Referer 时自动补上，面板设置里可以关闭。
 - \`checksum\` 可选：\`{ algorithm, value }\`，algorithm 支持 md5/sha1/sha256/sha512/crc32，完成后校验，不匹配则任务失败。
 - \`sha256\` 可选：兼容旧参数，等价于 \`checksum: { algorithm: 'sha256', value }\`。
 - \`urls\` 可选数组：批量创建（最多 20 个），\`mirrors\` 为每个任务提供备用镜像。
@@ -3188,6 +4045,18 @@ const SKILL_CONTENT = `# 多线程下载器（downloader）
 - 返回大小、是否支持 Range（能否分片/续传）、Content-Disposition 文件名、ETag 与 Last-Modified。
 - 401/403 时直接说明需要 \`headers\` 提供 Cookie / Referer / Authorization；可选 \`doh: true\` 走 DoH 解析。
 
+### cookies
+
+\`cookies({ action, url?, host?, text?, entries?, name? })\`
+
+手动导入站点 Cookie。浏览器把 Cookie 加密存盘（DPAPI / App-Bound / 密钥环），插件读不到，所以只能由用户提供。
+
+- **文本**：\`{ action: 'save', host, text }\`。\`text\` 支持 Cookie 头（\`a=1; b=2\`）、每行一个、DevTools 表格（Tab 分隔，第三列是域名）、\`Set-Cookie: …\`、JSON，以及「名称 / 内容 / 域 / 路径 / 发送 / 可供脚本使用 / 已创建 / 到期」这种单条表单。
+- **截图**：插件不做 OCR。直接用你自己的读图能力看这张图片（或让用户改贴文本），把读到的内容按上面的文本形式传给 \`save\`。从图片转写容易看错 \`0/O\`、\`1/l/I\` 和长串大小写，拿不准的先与用户核对。
+- **逐项口述**：\`save\` 传 \`entries: [{ name, value, domain?, path?, hostOnly?, httpOnly?, createdAt?, expiresAt? }]\`；\`name\`、\`value\` 必填，域名取条目自己的 \`domain\`，其次 \`host\`，最后 \`url\` 的主机名（域名必填，猜错会把 Cookie 发到别的站点）。
+- \`list\` 只看域名、名字、条数与过期名单（不回传值）；\`remove({ host, name })\` 删一条，\`remove({ host })\` 删整个站点。
+- 同名 Cookie 覆盖旧的、其余保留；到期的 Cookie 不再被发送。导入后新建的下载任务自动带上该站点 Cookie，用户显式在 \`headers\` 里给 Cookie 时以用户为准。
+
 ## 面板设置（Web GUI 侧边栏「多线程下载器」）
 
 所有设置收在面板底部的 **设置** 卡片里，默认收起，点标题展开；展开后按四组排列：**连接与带宽**、**下载与续传**、**Agent 与阈值**、**网络与站点**。收起时标题栏右侧显示当前关键值（并发数、限速、静默阈值、DoH 状态）。
@@ -3195,7 +4064,7 @@ const SKILL_CONTENT = `# 多线程下载器（downloader）
 
 
 - **全局限速**：KB/s，0 表示不限；所有任务共享。
-- **并发限制数**：1..64，默认 16；这里限制的是**连接数**，即同时下载的任务数 × 每个任务的线程数。超出部分排队，Agent 自主模式同样受它约束、不能绕过。
+- **并发限制数**：1..128，默认 16；这里限制的是**连接数**，即同时下载的任务数 × 每个任务的线程数。超出部分排队，Agent 自主模式同样受它约束、不能绕过。
 - **设备负载自适应**（默认开）：每 2 秒采样 CPU 与内存占用，压力高时立即把实际连接预算压到设定值的一部分（最多压到 20%），资源回落后每两个采样周期抬一档，约半分钟恢复满速（默认上限 16 时约 28 秒）。设备性能一般时无需手动调小并发。
 - **站点风控自适应**（默认开）：同一网站（按注册域归并，含 cdn/www 等子域和不同页面）返回 403/429/503/567 时，该站点自动降一档——并发 4 → 2 → 1，聚合限速 2 MB/s → 768 → 256 → 128 KB/s，并冷却 3 → 8 → 20 → 60 秒后继续；连续成功若干段后逐档恢复。**不同网站各自独立**，被风控的站点不会拖慢其它站点，也不会占用全局连接预算等待冷却。
 
@@ -3204,6 +4073,13 @@ const SKILL_CONTENT = `# 多线程下载器（downloader）
 - **Agent 自主模式**：默认开启。开启后面板上的静默/单线程设置被屏蔽（数值保留，仍约束 Agent 任务）；Agent 可用 \`threads\` / \`singleThread\` 指定自己的策略。用户手动下载不受影响。
 - **DoH 解析**：面板开关，开启前有风险确认；可选 Cloudflare / AliDNS / Tencent。Agent 可用 \`doh\` / \`dohProvider\` 为单个任务启用。
 - **GitHub 模式**：Agent 用 \`github: true\` 把 Release 直链换成 API 资产链接，避免 github.com DNS 污染。
+- **预设 Referer**（默认开）：GitHub / SourceForge / Google Drive / OneDrive / 百度网盘 / 腾讯云 COS / 阿里云 OSS / 七牛 / 123 云盘 / 蓝奏云 / pixeldrain / MediaFire / MEGA / B 站 / Hugging Face / ModelScope 等平台的下载自动补 Referer；用户显式给了 Referer 就不覆盖。
+- **Cookie 管理**（新建下载卡片右上角的「Cookie 管理」按钮）：四个页签——已保存 / 从浏览器导入 / 手动填写 / 批量粘贴。
+  - **从浏览器导入 → Edge / Chrome / Brave 走扩展桥**（推荐）：插件目录下的 \`extension/\` 是一个最小 MV3 扩展，在浏览器里「加载已解压的扩展程序」选它即可——manifest 里写了固定 \`key\`，扩展 ID 恒定，加载完会凭 \`Origin: chrome-extension://<id>\` 自动连上，**不需要填配对码**。之后面板里填域名（留空 = 全部）点「从浏览器导入」，扩展用 \`chrome.cookies\` 读、**由浏览器自己解密**，经 \`127.0.0.1:53821\` 回传；不复制配置、不用退出浏览器、不碰 App-Bound 加密。改了 manifest 的副本仍可用 10 分钟有效的一次性配对码兜底；Cookie 值不进日志与对话。「探测」只统计不写入；导入后会对填了的域名各探一次 HEAD 做有效性检查。
+  - **Firefox 走直接读取**：Firefox 的 Cookie 值是明文存在 \`cookies.sqlite\` 里（NSS 密钥库只用于登录密码），所以不需要扩展：面板「Firefox（直接读取）」自动列配置（条数 / 会话数 / 能否读），填域名后点某个配置的「导入」就只读打开它的 Cookie 库（活库在 WAL 上读不动时复制 db + wal + shm 到临时目录读，读完即删），不用关浏览器、不改原文件。便携版可用构造参数 \`firefoxRoots\` 指配置根目录。
+  - 手动填写：**名称、内容、域必填**，路径 / 发送 / 可供脚本使用 / 已创建 / 到期可选；也可以把 Cookie 的截图或文本发给 Agent，由 \`cookies\` 工具导入（截图由 Agent 自己读成文字后再保存）。
+  - 已保存按一级域分组，已过期标红、未过期标绿、会话 Cookie 不着色；可批量删除、单条重编辑。
+  - 同名（域 + 路径 + 名称）覆盖、其余保留；到期的 Cookie 不再发送。Cookie 只保存在 Host 本地设置文件（POSIX 上权限 0600）。
 - **停滞看门狗**（默认开）：连接半死却还在涓流（几 B/s）时，按窗口吞吐（默认 60 秒、64 KB 下限）判定停滞并换一组新连接，不消耗重试预算；换两次仍极慢就标记「远端极慢」（任务带 \`slow: true\`、不再给 ETA），继续下载而不判失败。限速跟随：用户设的全局限速与站点聚合限速会压低判定下限，不会误判。
 - 以上都是 Host 级设置，自动保存到 profile 目录下的 \`multithread-downloader.json\`，DSH 重启后恢复；\`cordis.patch.yml\` 只作为首次默认值。
 
@@ -3211,7 +4087,8 @@ const SKILL_CONTENT = `# 多线程下载器（downloader）
 
 - 侧边栏「多线程下载器」图标显示未完成任务数（行尾或图标角标）。
 - 对话输入框上方有实时进度条：多任务按总大小切成多段，显示已下载/总大小、聚合百分比、总速度；右侧方形箭头可收起，收起后点居中的胶囊恢复。
-- 任务卡片显示进度、速度、线程数、暂停/继续/取消/移除；达到阈值的任务显示进度曲线与 ETA。
+- 任务列表支持三种查看方式：**基本**（名称、状态、进度条）、**详细信息**（默认，另加大小/速度/线程/操作）、**完整**（再加进度曲线与 ETA）；选择记在本机浏览器里。
+- 任务卡片显示进度、速度、线程数、暂停/继续/取消/移除；达到阈值的任务在「完整」视图显示进度曲线与 ETA。
 
 ## 判断完成
 
@@ -3223,7 +4100,7 @@ const SKILL_CONTENT = `# 多线程下载器（downloader）
 ## 注意
 
 - 下载目录是本机（dsh Host）路径，不是浏览器所在设备。
-- 需要登录/防盗链的文件请通过 \`headers\` 提供 Cookie / Referer / Authorization；本插件不接管浏览器登录态。
+- 需要登录/防盗链的文件：先用 \`cookies\` 工具（或面板「Cookie 管理」）导入站点 Cookie，之后的任务自动带上；也可以直接在 \`headers\` 里给 Cookie / Referer / Authorization。主流平台的 Referer 会自动补。
 - 任务列表保存在 Host 内存中，DSH 重启后任务记录丢失，但已完成的文件仍在磁盘。
 - 同名文件会自动追加 \` (1)\` 等后缀，不会覆盖已有文件。
 - 阈值设置属于插件 UI；agent 工具没有修改设置的 action。
@@ -3254,10 +4131,13 @@ export function apply(ctx, config) {
     dohEnabled: config?.dohEnabled === true,
     dohProvider: normalizeDohProvider(config?.dohProvider),
     githubEnabled: config?.githubEnabled === true,
+    refererPresets: config?.refererPresets !== false,
+    siteCookies: {},
     stallWatchdog: config?.stallWatchdog !== false,
     stallWindowMs: numberConfig(config?.stallWindowSec, 60, 10, 600) * 1000,
     settingsPath,
     tasksPath,
+    bridgeStateDir: profileDirectory,
   })
   const persistedSettings = readSettingsFile(settingsPath)
   if (Object.keys(persistedSettings).length > 0) {
@@ -3276,7 +4156,16 @@ export function apply(ctx, config) {
   }, 'multithread-downloader: tasks')
 
   ctx.effect(() => {
-    const disposers = makeRoutes(manager).map((route) => ctx.webServer.register(route))
+    const disposers = makeRoutes(manager, {
+      // 目录选择走 DSH 自己的 directoryPicker（桌面壳是系统对话框，纯 Web 可能只有 browse）。
+      picker: () => {
+        try {
+          return typeof ctx.get === 'function' ? ctx.get('directoryPicker') ?? null : null
+        } catch {
+          return null
+        }
+      },
+    }).map((route) => ctx.webServer.register(route))
     return () => {
       for (const dispose of disposers) dispose()
     }
@@ -3285,6 +4174,7 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.tools.register(makeTool(manager)), 'multithread-downloader: tool')
   ctx.effect(() => ctx.tools.register(makeDohTool(manager)), 'multithread-downloader: doh tool')
   ctx.effect(() => ctx.tools.register(makeProbeTool(manager)), 'multithread-downloader: probe tool')
+  ctx.effect(() => ctx.tools.register(makeCookiesTool(manager)), 'multithread-downloader: cookies tool')
 
   if (config?.announceToAgent !== false) {
     ctx.inject(['systemPrompt'], (scoped) => {
@@ -3323,4 +4213,4 @@ export function apply(ctx, config) {
 }
 
 /** 仅用于测试的纯函数导出；DSH 加载器会忽略额外命名导出。 */
-export const __test = { apply, makeTool, makeRoutes, TOOL_PARAMETERS, TASK_SCHEMA, sanitizeHeaders, retryDelay, RateLimiter, ConnectionSlots, probe, fetchWithRedirects, fileSha256, fileChecksum, normalizeChecksum, CHECKSUM_ALGORITHMS, freeDiskBytes, defaultDownloadDirectory, parseGithubReleaseUrl, normalizeDohProvider, DOH_PROVIDERS, autoThreadsForBytes, fingerprintChange, ifRangeValue, DownloadTask, Downloader, LoadGovernor, ResourceSampler, SiteGovernor, SiteLimiter, siteKeyForUrl, cpuPercentBetween, loadStepFor, memoryPressurePercent, signedUrlExpiry, headersForRedirect, httpStatusOf, SITE_LEVELS, RISK_STATUS, SITE_RISK_DEDUP_MS, SITE_DECAY_MS, makeDohTool, makeProbeTool, resolverFor }
+export const __test = { apply, makeTool, makeRoutes, TOOL_PARAMETERS, TASK_SCHEMA, sanitizeHeaders, retryDelay, RateLimiter, ConnectionSlots, probe, fetchWithRedirects, fileSha256, fileChecksum, normalizeChecksum, CHECKSUM_ALGORITHMS, freeDiskBytes, defaultDownloadDirectory, parseGithubReleaseUrl, normalizeDohProvider, DOH_PROVIDERS, autoThreadsForBytes, fingerprintChange, ifRangeValue, DownloadTask, Downloader, LoadGovernor, ResourceSampler, SiteGovernor, SiteLimiter, siteKeyForUrl, cpuPercentBetween, loadStepFor, memoryPressurePercent, signedUrlExpiry, headersForRedirect, httpStatusOf, SITE_LEVELS, RISK_STATUS, SITE_RISK_DEDUP_MS, SITE_DECAY_MS, makeDohTool, makeProbeTool, makeCookiesTool, COOKIES_TOOL_PARAMETERS, COOKIES_OUTPUT_SCHEMA, resolverFor }

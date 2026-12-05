@@ -1,6 +1,6 @@
 {
   "name": "dsh-multithread-downloader",
-  "version": "1.6.0",
+  "version": "2.0.0",
   "type": "module",
   "main": "./lib/index.js",
   "description": "多线程分片 HTTP/HTTPS 下载器（DSH 插件）：Host 端分片并发、断点续传、请求头、镜像、校验、限速与 Agent 工具。",
@@ -14,6 +14,10 @@
     "./limits": "./lib/limits.js",
     "./files": "./lib/files.js",
     "./checksum": "./lib/checksum.js",
+    "./referer": "./lib/referer.js",
+    "./cookies": "./lib/cookies.js",
+    "./cookie-bridge": "./lib/cookie-bridge.js",
+    "./firefox": "./lib/firefox.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
@@ -21,17 +25,15 @@
     "index.js",
     "client.js",
     "lib/*.js",
+    "extension/",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "bin/picker.exe",
-    "bin/picker.cs",
     "LICENSE",
     "CHANGELOG.md",
     "SECURITY.md",
-    "PUBLISHING.md",
-    "bin/build.ps1"
+    "PUBLISHING.md"
   ],
   "dsh": {
     "bundle": {
@@ -65,7 +67,7 @@
     "@deepseek-ai/dsh": ">=0.2.1-rc.2"
   },
   "scripts": {
-    "test": "node --test test/host.test.mjs test/plugin.test.mjs test/stall.test.mjs",
+    "test": "node --test test/host.test.mjs test/plugin.test.mjs test/stall.test.mjs test/cookies.test.mjs test/firefox.test.mjs test/cookie-bridge.test.mjs test/referer.test.mjs",
     "pack:check": "npm pack --dry-run",
     "doc:check": "node scripts/doccheck.mjs"
   },

@@ -73,7 +73,7 @@ const docVersion = row(handover, '版本')
 if (!docVersion) note('交接页 §1 缺少「版本」行')
 else if (docVersion !== pkg.version) note(`版本不一致：package.json ${pkg.version} / handover §1 ${docVersion}`)
 
-const testCount = ['host', 'plugin', 'stall'].reduce((sum, name) => {
+const testCount = ['host', 'plugin', 'stall', 'cookies', 'firefox', 'cookie-bridge', 'referer'].reduce((sum, name) => {
   const text = readFileSync(join(root, 'test', `${name}.test.mjs`), 'utf8')
   return sum + (text.match(/^\s*(?:test|it)(?:\.\w+)?\s*\(/gm) ?? []).length
 }, 0)

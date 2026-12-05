@@ -63,14 +63,16 @@
 - 停滞看门狗：连接半死但还在涓流时按窗口吞吐判定，换一组连接（最多 2 次），之后标记「远端极慢」继续下
 - 镜像回退、批量 URL
 - 可选多算法校验（SHA-256 / SHA-512 / SHA-1 / MD5 / CRC32）、下载前磁盘空间检查
-- 全局限速（默认 100 MB/s）与并发限制数（默认 16 条连接，= 任务数 × 线程数；超出排队，Agent 自主模式同样受约束）
+- 全局限速（默认 100 MB/s）与并发限制数（默认 16 条连接，可调到 128；= 任务数 × 线程数，超出排队，Agent 自主模式同样受约束）
 - 设备负载自适应：每 2 秒采样 CPU/内存，持续高负载才收缩，空闲时回到设定值，回落逐步恢复
 - 站点风控自适应：403/429/503/567 后按站点降并发 + 聚合限速 + 冷却重试，站点之间互不影响
 - 可选 DoH 解析（Cloudflare / AliDNS / Tencent）
 - GitHub Release 直链自动转 API 资产链接
+- 主流平台（GitHub / SourceForge / Google Drive / OneDrive / 百度网盘 / 腾讯云 COS / 阿里云 OSS / 123 云盘 / 蓝奏云 / MediaFire / MEGA / B 站 / Hugging Face 等）自动补预设 Referer
+- 站点 Cookie 三个来源：手动填写（名称/内容/域必填，路径/发送/HttpOnly/创建/到期可选）、**浏览器扩展桥**（Chromium 系：自带扩展用 `chrome.cookies` 读，浏览器自己解密；固定扩展 ID，加载完自动连接、连上即推整份 Cookie 快照供勾选，导入直接在本地完成，没有配对码，只走 127.0.0.1）、或 **Firefox 直接读取**（Firefox 的 Cookie 是明文，只读打开 `cookies.sqlite`）；截图或文本也能交给 Agent 导入
 - `forceDisplay` 强制显示低于静默阈值的任务，并显示速度曲线
-- 面板、侧边栏未完成计数、对话进度条、速度曲线
-- Windows Known Folder 默认目录、系统原生目录选择器
+- 面板、侧边栏未完成计数、对话进度条、速度曲线；任务列表支持「基本 / 详细信息 / 完整」三种查看方式
+- Windows Known Folder / Linux XDG 默认目录；目录选择交给 DSH 的目录选择能力，缺失时提示直接输入路径
 
 ---
 
@@ -110,16 +112,26 @@ link:F:\DSH_Work\multithread-downloader
 
 ### 侧边栏面板
 
-- 新建下载：URL、保存目录、线程数、开始下载
+- 新建下载：URL、保存目录、线程数、开始下载；目录右侧的「选择…」只在 DSH 提供原生目录选择器时出现，否则提示「无可用目录选择器，请直接输入下载路径」；**卡片右上角是「Cookie 管理」按钮**（旁边显示当前站点已保存的条数，有 Cookie 时多一个「清除」），不用展开高级选项
 - 高级选项：请求头、校验算法与校验值、批量 URL
 - **设置**：面板底部一张可折叠卡片，默认收起；标题栏显示当前关键值（并发、限速、静默阈值、DoH 状态），点标题展开。展开后按四组排列：
-  - **连接与带宽**：并发限制数、全局限速、设备负载自适应
-  - **下载与续传**：自动分片数、续传指纹校验
+  - **连接与带宽**：并发限制数（1–128）、全局限速、设备负载自适应
+  - **下载与续传**：自动分片数、续传指纹校验、停滞看门狗
   - **Agent 与阈值**：Agent 自主模式、静默下载阈值、单线程阈值
-  - **网络与站点**：站点风控自适应、DoH 解析与提供商、GitHub 模式
+  - **网络与站点**：站点风控自适应、DoH 解析与提供商、GitHub 模式、预设 Referer
 - 任务列表：状态、进度、速度、**剩余时间（ETA）**、大小、操作按钮
-- 统计栏显示进行中/已完成/总速度/预计剩余/任务数/连接数 x/y
-- 大文件任务显示速度曲线
+- 统计栏显示进行中/已完成/总速度/预计剩余/连接数 x/y、设备负载
+- 大文件任务在「完整」视图显示速度曲线
+
+### 查看方式
+
+任务列表右上角可在三种查看方式间切换，选择记在本机浏览器（`localStorage`），刷新后保持：
+
+| 查看方式 | 内容 |
+|---|---|
+| 基本 | 文件名、状态、百分比、进度条、操作按钮（一行紧凑显示） |
+| 详细信息 | 基本 + 大小、速度、ETA、线程数、保存路径（默认） |
+| 完整 | 详细信息 + 大文件速度曲线与 ETA、停滞/指纹/风控提示 |
 
 ### 对话进度条
 
@@ -245,7 +257,7 @@ Agent 通过 `downloader` 工具创建的任务视为 **Agent 下载**：
 
 | 分组 | 设置 | 默认 | 范围 / 说明 |
 |---|---|---|---|
-| 连接与带宽 | 并发限制数 | 16 | 1–64；连接数 = 任务数 × 线程数，超出排队，Agent 不能绕过 |
+| 连接与带宽 | 并发限制数 | 16 | 1–128；连接数 = 任务数 × 线程数，超出排队，Agent 不能绕过 |
 | 连接与带宽 | 全局限速 | 100 MB/s | 0 表示不限 |
 | 连接与带宽 | 设备负载自适应 | 开启 | 持续高负载收缩连接预算，空闲回满，回落逐步恢复 |
 | 下载与续传 | 自动分片数 | 开启 | 按大小 4/6/8，运行中最多 8 条连接（收尾也保持满并发）；显式 threads 优先且不爬升 |
@@ -257,6 +269,7 @@ Agent 通过 `downloader` 工具创建的任务视为 **Agent 下载**：
 | 网络与站点 | 站点风控自适应 | 开启 | 403/429/503/567 后按站点降档、限速、冷却 |
 | 网络与站点 | DoH 解析 | 关闭 | Cloudflare / AliDNS / Tencent；开启前弹风险确认 |
 | 网络与站点 | GitHub 模式 | 关闭 | GitHub Release 直链转 API 资产 |
+| 网络与站点 | 预设 Referer | 开启 | 主流平台自动补 Referer；手动填写的不覆盖 |
 
 设置保存在 profile 目录的：
 
@@ -264,7 +277,7 @@ Agent 通过 `downloader` 工具创建的任务视为 **Agent 下载**：
 multithread-downloader.json
 ```
 
-当前配置版本：13。
+当前配置版本：15（站点 Cookie 改存条目数组，带路径/发送/HttpOnly/创建/到期；POSIX 上文件权限 0600）。
 
 ---
 
@@ -422,6 +435,106 @@ https://github.com/<owner>/<repo>/releases/download/<tag>/<file>
 - 停滞看门狗换连接是健康检查，不消耗上面这 4 次预算，也不退避
 - 可重试状态：408 / 425 / 429 / 500 / 502 / 503 / 504
 - 不重试：401/403 等客户端错误、非标准 5xx（如 567）
+
+### 预设 Referer
+
+面板「网络与站点 → 预设 Referer」默认开启。命中下表平台且**用户没有显式给 Referer**时，自动补一个平台 Referer：
+
+| 平台 | 匹配域名（含常见 CDN 子域） | Referer |
+|---|---|---|
+| GitHub | github.com / objects.githubusercontent.com / codeload.github.com | `https://github.com/` |
+| SourceForge | sourceforge.net / downloads.sourceforge.net | `https://sourceforge.net/` |
+| Google Drive | drive.google.com / docs.google.com | `https://drive.google.com/` |
+| OneDrive / SharePoint | onedrive.live.com / 1drv.ms / *.sharepoint.com | `https://onedrive.live.com/` |
+| 百度网盘 | pan.baidu.com / pcs.baidu.com | `https://pan.baidu.com/` |
+| 腾讯云 COS | *.myqcloud.com | `https://cloud.tencent.com/` |
+| 阿里云 OSS | *.aliyuncs.com | `https://www.aliyun.com/` |
+| 七牛 | *.qiniudn.com / *.clouddn.com | `https://www.qiniu.com/` |
+| 123 云盘 | 123pan.com / 123684.com / 123865.com | `https://www.123pan.com/` |
+| 蓝奏云 | lanzou*.com / lanzoui.com / lanzoux.com / lanzouw.com | `https://www.lanzou.com/` |
+| pixeldrain | pixeldrain.com | `https://pixeldrain.com/` |
+| MediaFire | mediafire.com | `https://www.mediafire.com/` |
+| MEGA | mega.nz / mega.co.nz | `https://mega.nz/` |
+| 哔哩哔哩 | *.bilivideo.com / *.bilivideo.cn / *.hdslb.com | `https://www.bilibili.com/` |
+| Hugging Face | huggingface.co / cdn-lfs.huggingface.co / cdn-lfs.hf.co | `https://huggingface.co/` |
+| ModelScope | modelscope.cn / modelscope.oss-cn-beijing.aliyuncs.com | `https://modelscope.cn/` |
+| Steam 内容 | *.steamcontent.com / *.steamusercontent.com | `https://steamcommunity.com/` |
+| Discord 附件 | cdn.discordapp.com / media.discordapp.net | `https://discord.com/` |
+| Twitter/X 媒体 | *.twimg.com | `https://x.com/` |
+| Patreon | patreon.com / *.patreonusercontent.com | `https://www.patreon.com/` |
+
+规则：大小写不敏感；用户给的 `Referer`（任意大小写）优先；未知域名不加任何头。完整表见 `lib/referer.js`。
+
+### Cookie 管理
+
+Cookie 有三个来源：**你手动填**、**浏览器扩展桥**（Chromium 系，自带一个最小扩展用浏览器自己的 `chrome.cookies` 读，连上就把 Cookie 快照摊给你勾选、导入不再往返，推荐），或者 **Firefox 直接读取**（Firefox 的 Cookie 本来就是明文）。
+
+Chromium 系浏览器把 Cookie 加密存在本地数据库里（Windows DPAPI / App-Bound、Linux 密钥环），插件**不做离线解密**——密钥不归我们管，硬解也不稳；Chrome/Edge 127+ 的 App-Bound 密钥还绑在原始配置路径上，复制一份配置出来也解不开（实测副本读出来是 0 条）。但浏览器自己会解密，所以只要让它自己把 Cookie 交出来就行：扩展在浏览器进程里调 `chrome.cookies`，拿回来的就是明文。**Firefox 不一样**：它把 Cookie 明文存在 `cookies.sqlite`（NSS 密钥库只用于登录密码），所以插件直接只读打开那个库即可，不需要扩展，也不用关浏览器。
+
+> 早先还有两条路——「磁盘快照」（复制配置 + 无窗口实例读回）与「连一个开着调试端口的浏览器」（CDP）——已经**移除**：前者在 Chrome/Edge 127+ 上一定读 0 条，后者要求浏览器自己开调试端口、日常浏览器没有。
+
+面板：新建下载卡片右上角的「Cookie 管理」按钮，里面四个页签。
+
+**① 已保存**
+
+- 按一级域分组（`example.com` 下面挂 `api.example.com` / `www.example.com`，子域那行把父域压暗、缩进显示）
+- 每条一行：勾选框、名字、路径、到期时间、状态
+  - **已过期**：名字与状态标红、左侧红条，且**不再随请求发送**
+  - **未过期**：状态标绿、左侧绿条
+  - **没有到期时间**（会话 Cookie）：不着色、不标状态
+- 支持全选、按组全选、按组删除整组、删除整站、单条删除
+- **重编辑**：点某行的「编辑」，行内展开表单（名称/内容/域/路径/发送/HttpOnly/已创建/到期），改完保存；把到期时间清空就变回会话 Cookie；改了域名会搬到新的站点分组下
+
+**② 从浏览器导入**
+
+**A. 浏览器扩展桥（推荐）**
+
+1. 插件目录下有个 `extension/`（随插件一起发布，不用去商店装）。在 `chrome://extensions`（Edge 是 `edge://extensions`）打开「开发者模式」→「加载已解压的扩展程序」→ 选这个目录
+2. 回到面板，这一页顶部会显示**接收器状态**。扩展 manifest 里带固定 `key`，本插件据此算出扩展 ID，扩展加载后几秒内会自己连上（面板从「等待扩展连接」变成「已连接 · N 个站点 / M 条」），**没有配对码、也不用点扩展图标**。连上的同时扩展就把这个浏览器的**整份 Cookie 快照**推过来（值也在里面，但只放 Host 内存、不落盘），面板里直接出现一份可勾选的站点列表
+3. 用筛选框找站点、勾选要导的站点（「全选」只作用于当前筛选出来的那些），点「导入所选」才真的落盘（同名同路径同域覆盖、其余保留）。导入直接用已收到的快照，**不会再向扩展要一次数据**，所以是即时的；扩展断开、浏览器关掉都能导
+4. 正式导入后 Host 会对选中的域名各发一次 HEAD（最多 5 个）：`200` 说明 Cookie 没被踢；`401/403` 往往是 Cookie 失效或站点防盗链，面板会把状态码列出来
+5. 扩展读的是浏览器自己解密好的值，**不复制配置、不用退出浏览器、不碰 App-Bound 加密**；快照只经 `127.0.0.1:53821` 回传一次并留在内存里，值不进日志、不进对话
+6. 快照会过期（重新登录过、换了站点）：点面板上的「读取」，或点扩展图标 →「读取并发送」。扩展挂着长轮询，一般一秒内就有回音；它睡着了（MV3 的 alarm 下限 30 秒）最多等半分钟
+
+> 安全边界：接收器只在打开这一页或点导入时启动，插件重载即关闭；调用它需要 token（`<profile>/multithread-downloader-bridge-token`，0600），扩展凭固定扩展 ID 的 Origin 自动换取（`POST /hello`）——**没有配对码这条路**，改了 manifest 的副本会被拒绝；token 不出现在任何接口响应里。Cookie 值只在扩展推快照时经回环传一次、只放 Host 内存；导入是本地挑选，不再产生第二次回传。
+
+**B. Firefox（直接读取）**
+
+> Firefox 把 Cookie 值明文存在 `cookies.sqlite` 里（NSS 密钥库只用于登录密码），所以这条路**不需要扩展、不需要退出 Firefox**。
+
+1. 打开这个页签时会自动扫一次（也可以点「扫描 Firefox 配置」）：Host 读每个配置根目录下的 `profiles.ini`，列出配置名、Cookie 条数、会话条数，以及是否可读（读不到的会写出原因，比如「这个配置里还没有 Cookie 库」）
+2. 在域名输入框里填要导的站点（逗号分隔，**留空 = 全部**）
+3. 点某个配置右侧的「导入」：Host 只读打开它的 `cookies.sqlite`（活库在 WAL 上读不动时，把 `cookies.sqlite` + `-wal` + `-shm` 复制到临时目录再读，读完立刻删副本），按域名过滤后写进站点 Cookie 库，来源标记为「浏览器」
+4. 填了域名时，导入后同样会对前 5 个域名各发一次 HEAD，把 `200` / `401/403` 列出来
+
+> 原配置全程只读：不改文件、不启动 Firefox、不写回；Cookie 值不进日志、不进对话，页面只显示配置名、域名与条数。配置根目录按平台自动找（Windows `%APPDATA%\Mozilla\Firefox`、Linux `~/.mozilla/firefox` 以及 snap / flatpak、macOS `~/Library/Application Support/Firefox`）；便携版可以用构造参数 `firefoxRoots` 指过去。
+
+**③ 手动填写**：名称、内容、域必填；路径、发送、HttpOnly、已创建、到期可选。点「添加一条」逐条填。
+
+**④ 批量粘贴**：把整段文本贴进来点「解析」，会拆成条目并切到「手动填写」页签继续改。支持：
+
+- Cookie 头 `a=1; b=2`
+- 每行一条 `a=1`
+- DevTools 表格（Tab 分隔，第三列是域名）
+- `Set-Cookie: …; Domain=.example.com; Path=/dl`
+- JSON（`[{name,value,domain}]` 或 `{"a":"1"}`）
+- 「名称 / 内容 / 域 / 路径 / 发送 / 可供脚本使用 / 已创建 / 到期」这种单条表单
+
+**合并规则**：同一个「域 + 路径 + 名称」覆盖旧的，其余保留——分几次填同一个站点不会清掉之前填的；同名但不同路径是两条不同的 Cookie（和浏览器一致）。
+
+**把截图或文本交给 Agent**：同插件提供 `cookies` 工具
+
+| 输入 | 工具调用 |
+|---|---|
+| 文本（粘贴 Cookie 头/表格/JSON/表单） | `cookies({ action: 'save', host, text })` |
+| 截图 | 插件不做 OCR：直接把图片交给 Agent，由它读图后把内容（或条目）交给 `cookies({ action: 'save', … })` |
+| 逐项说明 | `cookies({ action: 'save', entries: [{ name, value, domain, path?, hostOnly?, httpOnly?, createdAt?, expiresAt? }] })` |
+
+- 截图只是「图」，插件不做识别：由 Agent 自己看图转写成文本（或条目）再保存，读错完全取决于模型的读图能力
+- 从图片转写常会看错 `0`/`O`、`1`/`l`、长串大小写：值长的 Cookie 建议直接粘贴文本；拿不准的先跟 Agent 核对一遍
+- 下载任务会自动带上与 URL 同域（含父域）、路径匹配、未过期的 Cookie；`headers.Cookie` 显式给出时以用户为准
+
+Cookie 只保存在 Host 的设置文件里，POSIX 权限 `0600`。列表接口不下发 Cookie 值，只有你点「编辑」时才单独取一次。
 
 ---
 
@@ -593,8 +706,12 @@ const meta = await net.probe('https://example.com/file.zip', AbortSignal.timeout
 | `lib/doh.js` | `createDohResolver`（A/AAAA/CNAME/TXT…，TTL 缓存）、`createDohDispatcher`（undici dispatcher，失败回退系统 DNS）、`resolveAddresses` |
 | `lib/net.js` | `parseHttpUrl`、`sanitizeHeaders`、`fetchWithRedirects`、`probe`、`fingerprintChange`、`ifRangeValue`、`retryDelay`、`resolveGithubAsset` |
 | `lib/limits.js` | `ConnectionSlots`、`RateLimiter`、`LoadGovernor`、`ResourceSampler`、`SiteGovernor`、`siteKeyForUrl` |
-| `lib/files.js` | `defaultDownloadDirectory`、`browseDirectory`、`sanitizeFilename`、`uniqueName`、`freeDiskBytes`、`autoThreadsForBytes` |
+| `lib/files.js` | `defaultDownloadDirectory`、`sanitizeFilename`（Windows/POSIX 两套规则）、`uniqueName`、`freeDiskBytes`、`autoThreadsForBytes`、`readSettingsFile` |
 | `lib/checksum.js` | `fileChecksum`（md5/sha1/sha256/sha512/crc32）、`normalizeChecksum` |
+| `lib/referer.js` | `REFERER_PRESETS`、`presetReferer`、`withPresetReferer`（主流平台预设 Referer） |
+| `lib/cookies.js` | `parseCookieText`、`parseCookieFields`、`mergeCookieEntries`（按域+路径+名判重）、`cookiesForUrl`、`cookieHeaderValue`、`domainMatchesHost`、`cookiePathMatches`、`domainGroupOf`、`cookieStatus`、`describeCookieEntries`、`applyCookiePatch`、`summarizeCookieHosts`（站点 Cookie 解析、匹配与面板用的逐条视图） |
+| `lib/firefox.js` | `firefoxProfileRoots`、`parseProfilesIni`、`listFirefoxProfiles`、`readFirefoxCookies`、`firefoxCookieToEntry`、`firefoxCookiesDbPath`（Firefox 配置枚举与 `cookies.sqlite` 只读读取） |
+| `lib/cookie-bridge.js` | `createCookieBridge`（回环接收器：`/ping` `/hello` `/index` `/cmd`）、`extensionIdFromKey`、`indexFromCookies`、`getOrCreateBridgeToken`、`normalizeDomains`、`cookieDomainMatches`、`entryFromExtensionCookie`、`bridgePort`（扩展桥） |
 
 自定义 DoH 端点（例如自建解析服务）可传 `createDohResolver({ provider, endpoint })`。
 
@@ -613,9 +730,18 @@ const meta = await net.probe('https://example.com/file.zip', AbortSignal.timeout
 | `/control` | POST | `pause/resume/cancel/remove` |
 | `/settings` | POST | 更新设置 |
 | `/summary` | POST | 侧边栏/进度条汇总 |
-| `/browse` | POST | 目录浏览 |
-| `/pick-directory` | POST | 调用系统原生目录选择器 |
-
+| `/pick-directory` | POST | 询问 DSH 原生目录选择能力；`{probe:true}` 只查能力，不带 probe 才调用 `pick()` |
+| `/cookies/list` | POST | 已保存站点（按一级域分组）与逐条明细：名字、路径、状态、到期；**不含值**（`{reveal:true}` 才带值，仅供排查） |
+| `/cookies/get` | POST | 单条 Cookie 的完整信息（**含值**，面板点「编辑」时取一次）：`{host, key}` |
+| `/cookies/update` | POST | 改一条：`{host, key, patch}`，改名/域/路径后会搬到新位置，返回新 `host` 与 `key` |
+| `/cookies/parse` | POST | 解析粘贴文本成候选条目（不保存） |
+| `/cookies/save` | POST | 保存条目或文本；同域+路径+名覆盖、其余保留 |
+| `/cookies/remove` | POST | 删除一条（`name`）、整个站点（只给 `host`/`url`），或批量 `{items:[{host,key}]}` |
+| `/cookies/bridge/status` | POST | 扩展桥状态：`port`、`running`、`connected`、`autoConnect`、`extensionIds`、`extensionPath`、`index{at,ageSec,hosts,total,domains,truncated}`（只有域名与条数，**不含值**）；**不回 token** |
+| `/cookies/bridge/refresh` | POST | 让扩展重新推一次 Cookie 快照；扩展没回话时返回 `{ok:false, timedOut:true, index}` |
+| `/cookies/bridge/import` | POST | `{domains, dryRun}` → 从已收到的快照里按域名导入（**不再向扩展要数据**，所以不等待、浏览器关掉也能导）；`dryRun` 只统计；成功时返回 `saved` / `total` / `hosts` / `checks`；还没收到快照时报错并提示先「读取」 |
+| `/cookies/firefox/scan` | POST | 列本机 Firefox 配置：`profiles[{id,profile,default,cookies,session,readable,error}]`，只读，不启动任何东西；**不回路径** |
+| `/cookies/firefox/import` | POST | 读一个配置并按域导入：`{id, domains}`；`domains` 空表示全部。返回 `saved` / `imported` / `total` / `skipped` / `checks`，**不回值** |
 `/state` 在并发相关字段上区分三层语义：
 
 - `maxConnections`：用户设定的连接上限；
@@ -650,12 +776,22 @@ curl -X POST http://127.0.0.1:60437/api/mtd/add \
 
 Windows 支持被重定向到 OneDrive/其他盘。
 
+### Linux 适配
+
+- 默认目录读取 `~/.config/user-dirs.dirs` 的 `XDG_DOWNLOAD_DIR`，缺失时回退 `~/Downloads`
+- 文件名清理按 POSIX 规则：只替换 `/` 与 NUL，保留 `:` `*` `?` `<` `>` `|` 等合法字符；保留名（CON/AUX/…）规则只在 Windows 生效
+- 超长文件名按 UTF-8 字节截断到 240 字节以内（EXT4/Btrfs 单段上限 255 字节）
+- 目录选择走 DSH 的目录选择能力；无原生选择器时提示直接输入路径（不再依赖 zenity/kdialog）
+- 截图导入不依赖任何本机识别组件：图交给 Agent，由模型读图后转成文本
+- 设置文件带站点 Cookie 时权限收紧到 `0600`
+
 ### 目录选择器
 
-- Windows：随包 `bin/picker.exe`，调用 `IFileOpenDialog`
-- macOS：`osascript`
-- Linux：`zenity` / `kdialog`
-- 失败回退插件内目录浏览器
+插件不再自带任何原生选择器（1.7.0 起移除了 `bin/picker.exe`、`osascript`、`zenity`/`kdialog` 调用）：
+
+- 有 DSH 原生目录选择能力时（桌面壳）：「选择…」调用 `ctx.directoryPicker` 的原生对话框
+- 纯 Web 部署或缺失原生选择器的 Linux：面板直接提示「无可用目录选择器，请直接输入下载路径」
+- 目录输入框始终可以直接填 Host 本机绝对路径
 
 ### 临时文件
 
@@ -676,8 +812,8 @@ Windows 支持被重定向到 OneDrive/其他盘。
 - 请求头会明文保存在 profile，敏感 Cookie 请自行评估
 - 插件可向用户指定目录写文件；不要对不可信 Agent 开放任意路径
 - DoH 会把 DNS 查询交给第三方，失败会回退系统 DNS
-- `bin/picker.exe` 未签名，Windows 可能触发 SmartScreen
-- 不接管浏览器登录态，不自动读取 Cookie
+- 插件**不做离线解密**（Chromium 的 DPAPI / App-Bound / 密钥环一概不碰）；能进到插件里的值只有四种来源：你手动填写/粘贴的文本、Agent 从你发的截图里读出的文本、**扩展桥**里浏览器自己交出来的明文、以及 **Firefox 的 `cookies.sqlite`**（Firefox 本就明文存放 Cookie，只读打开、不复制不留存、不改原文件）
+- Cookie 只保存在 Host 本地设置文件（POSIX 权限 0600），面板可逐条或整站删除
 
 ---
 
@@ -731,10 +867,28 @@ Windows 支持被重定向到 OneDrive/其他盘。
 
 ### 曲线不显示
 
+- 当前查看方式不是「完整」（基本/详细信息不画曲线）
 - 任务大小低于静默阈值且未设置 `forceDisplay`
 - 历史采样不足（刚创建/完成太快）
 - 页面未刷新到新客户端
 
+### 提示「无可用目录选择器」
+
+DSH 没有暴露原生目录选择能力（纯 Web 部署、无桌面壳的 Linux 等）。直接在目录输入框里填 Host 本机绝对路径即可，例如 `/home/me/Downloads`。
+
+### Cookie 管理里填了 Cookie 却不生效
+
+- 域填得比实际站点宽或窄：`example.com` 需要「包含子域」才对 `www.example.com` 生效；「仅限相同站点」只匹配该主机名
+- 路径设成了 `/dl`，而下载地址不在该路径下（路径按目录边界匹配）
+- 到期时间已过：面板列表会把它们标成「已过期」，并且不会再发送
+- 用错了端口/协议：Cookie 不区分端口，但域名必须一致
+- 用户显式在「请求头」里写了 `Cookie:` —— 它以用户为准，会覆盖站点 Cookie
+
+### 截图转写不准
+
+- 插件不做 OCR：截图由 Agent 自己读成文字，`0/O`、`1/l/I`、`5/S` 与长串大小写都可能看错
+- 值长的 Cookie（JWT、session id）建议直接粘贴文本，别用截图
+- 转写结果拿不准就先让 Agent 念一遍给你核对，再让它保存
 ### 速度远低于限速
 
 全局限速是上限，不是保底；实际速度受服务器/网络/连接数限制。
@@ -774,7 +928,9 @@ npm pack --dry-run
 - DoH 解析与缓存、`doh_lookup` 参数校验与 IP 短路、`http_probe` 不读正文
 - 中文目录与中文文件名端到端下载、GBK 响应头解码、OEM 输出解码
 - 多算法校验、ETA 计算、clean 释放文件名、队列中任务可暂停
-- `apply()` 注册三个工具 + 七条路由，dispose 后全部撤销；`pick-directory` 探测不再抛未定义错误；工具参数与输出 schema 覆盖实现真实读取/返回的字段
+- `apply()` 注册三个工具 + 九条路由，dispose 后全部撤销；`pick-directory` 只探测 DSH 的能力、不弹任何界面；工具参数与输出 schema 覆盖实现真实读取/返回的字段
+- 预设 Referer（未知平台不加头、用户显式 Referer 优先）、站点 Cookie 在父域/精确主机命中、host-only 不外溢、过期 Cookie 不发送、手动导入保存后任务自动带上
+- 三种查看方式的状态（`view`）由客户端渲染，「基本」不渲染大小/曲线
 
 CI：GitHub Actions，Node 22 / 24，Linux / Windows / macOS。
 
@@ -782,11 +938,12 @@ CI：GitHub Actions，Node 22 / 24，Linux / Windows / macOS。
 
 ## 版本与发布
 
-- 当前版本：**1.5.1**
-- npm：`latest = 1.5.1`
-- GitHub Release：`v1.5.1`（附件与 npm tarball 逐字节一致）
+- 当前版本：**2.0.0**（2026-12-05 发布）
+- 上一个已发布版本：1.6.0
 - 历史版本：
-  - 1.5.1：停滞看门狗——连接半死还在涓流时换一组连接（不消耗重试预算），两次仍极慢标记 `slow` 继续下而不失败；开发文档按模块拆分
+  - 2.0.0：补齐 1.7.0 / 1.8.0 / 1.9.0 三段未单独发布的内容——主页面 UI 统一与三种查看方式、移除插件自带原生目录选择器（目录交给 DSH）、并发上限 128、主流平台预设 Referer、Cookie 管理面板化与 `cookies` 工具、「从浏览器导入」只留扩展桥（免配对，按 manifest `key` 定扩展 ID）与 Firefox 直接读取、Linux 适配
+  - 1.9.0 / 1.8.0 / 1.7.0：未单独发布，内容含在 2.0.0 中
+  - 1.6.0：WAF 567 识别、整轮审计修复、进度曲线覆盖全程
   - 1.5.0：并发动态爬升到 8 条并在收尾保持满并发
   - 1.4.x 及更早：见 `CHANGELOG.md`
   - 1.3.1：修复审查发现的问题（416 空转、任务恢复、原生目录选择器、暂停后立即恢复的竞态、正文空闲超时）

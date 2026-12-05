@@ -14,6 +14,7 @@
         dohEnabled: false
         dohProvider: alidns
         githubEnabled: false
+        refererPresets: true
         maxConnections: 16
         loadAdaptive: true
         siteAdaptive: true

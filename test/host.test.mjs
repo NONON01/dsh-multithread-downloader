@@ -2294,3 +2294,437 @@ test('a task that cannot climb uses one request per chunk', async () => {
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+/** 构造一个不联网的 Downloader：add 之后只创建任务，pump 被换成空实现。 */
+async function offlineManager(directory, overrides = {}) {
+  const manager = new Downloader({
+    directory,
+    threads: 4,
+    maxConnections: 4,
+    largeFileMb: 16,
+    minThreadMb: 1,
+    minThreadEnabled: true,
+    agentAutonomy: true,
+    autoThreads: true,
+    fingerprintResume: true,
+    silentEnabled: true,
+    loadAdaptive: false,
+    siteAdaptive: false,
+    rateLimitBytes: 0,
+    settingsPath: join(directory, 'settings.json'),
+    tasksPath: join(directory, 'tasks.json'),
+    ...overrides,
+  })
+  manager.pump = () => {}
+  return manager
+}
+
+test('add fills the preset Referer for a known platform only when the caller did not', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-referer-'))
+  const manager = await offlineManager(directory)
+  try {
+    // GitHub Release 直链：预设 Referer 是 github.com（github 模式默认关闭，不会去解析 API）。
+    const task = await manager.add({ url: 'https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe' })
+    assert.equal(manager.get(task.id).headers.referer, 'https://github.com/')
+    const custom = await manager.add({
+      url: 'https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe',
+      headers: { referer: 'https://example.org/from-user' },
+    })
+    assert.equal(manager.get(custom.id).headers.referer, 'https://example.org/from-user')
+    // 未知平台不会凭空加头。
+    const plain = await manager.add({ url: 'https://downloads.example.test/a.zip' })
+    assert.equal(manager.get(plain.id).headers.referer, undefined)
+  } finally {
+    manager.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('add reuses a saved site cookie for the same registrable domain', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-sitecookie-'))
+  const manager = await offlineManager(directory, {
+    siteCookies: {
+      'example.com': {
+        cookies: [
+          { name: 'sid', value: 'abc', domain: 'example.com', hostOnly: false },
+          { name: 'theme', value: 'dark', domain: 'example.com', hostOnly: false },
+        ],
+      },
+      'cdn.other.test': { cookies: [{ name: 'only', value: 'this', domain: 'cdn.other.test' }] },
+    },
+  })
+  try {
+    const live = (snapshot) => manager.get(snapshot.id).headers
+    const sub = await manager.add({ url: 'https://www.example.com/file.zip' })
+    assert.equal(live(sub).cookie, 'sid=abc; theme=dark')
+    const exact = await manager.add({ url: 'https://cdn.other.test/file.zip' })
+    assert.equal(live(exact).cookie, 'only=this')
+    const unrelated = await manager.add({ url: 'https://unrelated.test/file.zip' })
+    assert.equal(live(unrelated).cookie, undefined)
+    const explicit = await manager.add({ url: 'https://www.example.com/x.zip', headers: { Cookie: 'mine=1' } })
+    assert.equal(live(explicit).cookie, 'mine=1', '用户显式给的 Cookie 优先')
+  } finally {
+    manager.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('过期或路径不匹配的站点 Cookie 不会被带上，siteCookieFor 报告 expired', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-cookie-expiry-'))
+  const manager = await offlineManager(directory, {
+    siteCookies: {
+      'expired.test': { cookies: [{ name: 'dead', value: 'x', domain: 'expired.test', expiresAt: Date.now() - 1000 }] },
+      'scoped.test': { cookies: [{ name: 'dl', value: '1', domain: 'scoped.test', path: '/files' }] },
+    },
+  })
+  try {
+    const expired = manager.siteCookieFor('https://expired.test/a.iso')
+    assert.equal(expired.cookie, '')
+    assert.deepEqual(expired.expired, ['dead'])
+    const miss = await manager.add({ url: 'https://expired.test/a.iso' })
+    assert.equal(manager.get(miss.id).headers.cookie, undefined)
+    // /files 下的 Cookie 不适用于根路径。
+    assert.equal(manager.siteCookieFor('https://scoped.test/a.iso'), null)
+    assert.equal(manager.siteCookieFor('https://scoped.test/files/a.iso').cookie, 'dl=1')
+  } finally {
+    manager.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('saveSiteCookies 保存条目并合并同名，listSiteCookies 不回传值，removeSiteCookie 逐条/整站删除', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-cookie-save-'))
+  const manager = await offlineManager(directory)
+  try {
+    const first = manager.saveSiteCookies({
+      entries: [
+        { name: 'sid', value: 'abc', domain: 'example.com', hostOnly: false },
+        { name: 'uid', value: '42', domain: 'example.com', hostOnly: false },
+      ],
+    })
+    assert.equal(first.hosts, 1)
+    assert.equal(first.total, 2)
+    assert.equal(manager.siteCookies['example.com'].cookies.length, 2)
+    assert.equal(manager.siteCookies['example.com'].source, 'manual')
+
+    // 同名覆盖 + 新增保留：分两次填不会清掉之前的。
+    const second = manager.saveSiteCookies({
+      entries: [
+        { name: 'sid', value: 'new', domain: 'example.com', path: '/', hostOnly: false },
+        { name: 'extra', value: 'e', domain: 'example.com', hostOnly: false },
+      ],
+    })
+    assert.equal(second.total, 3)
+    const header = manager.siteCookieFor('https://www.example.com/a.iso').cookie
+    assert.equal(header, 'sid=new; uid=42; extra=e')
+
+    // 清单只有名字与条数，不包含 Cookie 值。
+    const sites = manager.listSiteCookies()
+    assert.equal(sites.length, 1)
+    assert.equal(sites[0].host, 'example.com')
+    assert.deepEqual(sites[0].names, ['sid', 'uid', 'extra'])
+    assert.equal(JSON.stringify(sites).includes('new'), false)
+
+    // 已落盘：新实例读同一个设置文件也能拿到条目与属性。
+    const reread = lib.files.readSettingsFile(join(directory, 'settings.json'))
+    assert.equal(reread.siteCookies['example.com'].cookies.length, 3)
+    assert.equal(reread.siteCookies['example.com'].cookies[0].hostOnly, false)
+
+    assert.deepEqual(manager.removeSiteCookie({ host: 'example.com', name: 'uid' }), { removed: 1, host: 'example.com', name: 'uid' })
+    assert.deepEqual(manager.siteCookieFor('https://www.example.com/a.iso').cookie, 'sid=new; extra=e')
+    assert.equal(manager.removeSiteCookie({ host: 'example.com' }).removed, 2)
+    assert.equal(manager.siteCookieFor('https://www.example.com/a.iso'), null)
+  } finally {
+    manager.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('saveSiteCookies 缺少域名或解析不出条目时明确报错，不写入任何东西', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-cookie-errors-'))
+  const manager = await offlineManager(directory)
+  try {
+    assert.throws(() => manager.saveSiteCookies({ text: 'sid=abc' }), /缺少域名/)
+    assert.throws(() => manager.saveSiteCookies({ text: 'not a cookie', host: 'example.com' }), /没有解析出可用的 Cookie/)
+    assert.throws(() => manager.saveSiteCookies({ entries: [{ name: '', value: 'x' }], host: 'example.com' }), /没有解析出可用的 Cookie/)
+    assert.deepEqual(manager.listSiteCookies(), [])
+  } finally {
+    manager.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('settings schema v15 persists site cookies as entries and the preset-Referer switch', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-settings-'))
+  const manager = await offlineManager(directory)
+  try {
+    manager.applySettings({ refererPresets: false })
+    manager.siteCookies = {
+      'a.example': {
+        cookies: [{ name: 'k', value: 'v', domain: 'a.example', path: '/', hostOnly: true, httpOnly: false }],
+        source: 'manual',
+        count: 1,
+        importedAt: 5,
+      },
+    }
+    assert.equal(manager.persistSettings(), true)
+    const settings = lib.files.readSettingsFile(join(directory, 'settings.json'))
+    assert.equal(settings.schemaVersion, lib.SETTINGS_SCHEMA_VERSION)
+    assert.equal(settings.refererPresets, false)
+    assert.equal(settings.siteCookies['a.example'].cookies[0].name, 'k')
+    assert.equal(settings.siteCookies['a.example'].cookies[0].value, 'v')
+    if (process.platform !== 'win32') {
+      const { stat } = await import('node:fs/promises')
+      assert.equal((await stat(join(directory, 'settings.json'))).mode & 0o777, 0o600)
+    }
+  } finally {
+    manager.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('旧 v14 的「只存 Cookie 头」设置能读成条目（不需要迁移步骤）', () => {
+  const normalized = lib.files.normalizeSiteCookies({
+    'legacy.test': { cookie: 'sid=old; theme=dark', count: 2, source: 'chrome', importedAt: 9 },
+  })
+  assert.deepEqual(normalized['legacy.test'].cookies.map((entry) => [entry.name, entry.value]), [['sid', 'old'], ['theme', 'dark']])
+  assert.equal(normalized['legacy.test'].source, 'chrome')
+  assert.equal(normalized['legacy.test'].count, 2)
+})
+
+test('the connection limit accepts up to 128 and rejects beyond', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-limit-'))
+  const manager = await offlineManager(directory)
+  try {
+    manager.applySettings({ maxConnections: 128 })
+    assert.equal(manager.maxConnections, 128)
+    assert.throws(() => manager.applySettings({ maxConnections: 129 }), /1\.\.128/)
+    assert.throws(() => manager.applySettings({ maxConnections: 0 }), /1\.\.128/)
+  } finally {
+    manager.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('sanitizeFilename keeps POSIX-legal characters and still blocks separators', () => {
+  assert.equal(lib.files.sanitizeFilename('report:2026?.pdf', 'linux'), 'report:2026?.pdf')
+  assert.equal(lib.files.sanitizeFilename('a/b\\c.txt', 'linux'), 'a_b\\c.txt')
+  assert.equal(lib.files.sanitizeFilename('report:2026?.pdf', 'win32'), 'report_2026_.pdf')
+  assert.equal(lib.files.sanitizeFilename('CON.txt', 'linux'), 'CON.txt')
+  assert.equal(lib.files.sanitizeFilename('CON.txt', 'win32'), '_CON.txt')
+  // 超长中文名按 UTF-8 字节截断，不产生半个字符。
+  const long = lib.files.sanitizeFilename('中'.repeat(200), 'linux')
+  assert.equal(Buffer.byteLength(long, 'utf8') <= 240, true)
+  assert.equal(long.includes('\ufffd'), false)
+})
+
+test('sanitizeFilename keeps POSIX-legal characters and still blocks separators', () => {
+  assert.equal(lib.files.sanitizeFilename('report:2026?.pdf', 'linux'), 'report:2026?.pdf')
+  assert.equal(lib.files.sanitizeFilename('a/b\\c.txt', 'linux'), 'a_b\\c.txt')
+  assert.equal(lib.files.sanitizeFilename('report:2026?.pdf', 'win32'), 'report_2026_.pdf')
+  assert.equal(lib.files.sanitizeFilename('CON.txt', 'linux'), 'CON.txt')
+  assert.equal(lib.files.sanitizeFilename('CON.txt', 'win32'), '_CON.txt')
+  // 超长中文名按 UTF-8 字节截断，不产生半个字符。
+  const long = lib.files.sanitizeFilename('中'.repeat(200), 'linux')
+  assert.equal(Buffer.byteLength(long, 'utf8') <= 240, true)
+  assert.equal(long.includes('\ufffd'), false)
+})
+
+test('sanitizeFilename keeps POSIX-legal characters and still blocks separators', () => {
+  assert.equal(lib.files.sanitizeFilename('report:2026?.pdf', 'linux'), 'report:2026?.pdf')
+  assert.equal(lib.files.sanitizeFilename('a/b\\c.txt', 'linux'), 'a_b\\c.txt')
+  assert.equal(lib.files.sanitizeFilename('report:2026?.pdf', 'win32'), 'report_2026_.pdf')
+  assert.equal(lib.files.sanitizeFilename('CON.txt', 'linux'), 'CON.txt')
+  assert.equal(lib.files.sanitizeFilename('CON.txt', 'win32'), '_CON.txt')
+  // 超长中文名按 UTF-8 字节截断，不产生半个字符。
+  const long = lib.files.sanitizeFilename('中'.repeat(200), 'linux')
+  assert.equal(Buffer.byteLength(long, 'utf8') <= 240, true)
+  assert.equal(long.includes('\ufffd'), false)
+})
+
+test('sanitizeFilename keeps POSIX-legal characters and still blocks separators', () => {
+  assert.equal(lib.files.sanitizeFilename('report:2026?.pdf', 'linux'), 'report:2026?.pdf')
+  assert.equal(lib.files.sanitizeFilename('a/b\\c.txt', 'linux'), 'a_b\\c.txt')
+  assert.equal(lib.files.sanitizeFilename('report:2026?.pdf', 'win32'), 'report_2026_.pdf')
+  assert.equal(lib.files.sanitizeFilename('CON.txt', 'linux'), 'CON.txt')
+  assert.equal(lib.files.sanitizeFilename('CON.txt', 'win32'), '_CON.txt')
+  // 超长中文名按 UTF-8 字节截断，不产生半个字符。
+  const long = lib.files.sanitizeFilename('中'.repeat(200), 'linux')
+  assert.equal(Buffer.byteLength(long, 'utf8') <= 240, true)
+  assert.equal(long.includes('\ufffd'), false)
+})
+
+
+test('Cookie 管理面板：逐条明细不带值、单条取/改、跨域搬移、批量删除', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-cookie-panel-'))
+  const manager = await offlineManager(directory)
+  try {
+    manager.saveSiteCookies({
+      entries: [
+        { name: 'sid', value: 'abc', domain: 'example.com', hostOnly: false, expiresAt: Date.now() - 5000 },
+        { name: 'uid', value: '42', domain: 'example.com', hostOnly: false },
+        { name: 'token', value: 't', domain: 'api.example.com', hostOnly: true, expiresAt: Date.now() + 86400000 },
+        { name: 'old', value: 'o', domain: 'example.co.uk' },
+      ],
+    })
+
+    // 清单按一级域分组：主域在前、子域在后；状态已算好；值不下发。
+    const sites = manager.listSiteCookies()
+    assert.deepEqual(sites.map((site) => site.host), ['example.co.uk', 'example.com', 'api.example.com'])
+    assert.deepEqual(sites.map((site) => site.group), ['example.co.uk', 'example.com', 'example.com'])
+    const root = sites.find((site) => site.host === 'example.com')
+    assert.deepEqual(root.cookies.map((entry) => entry.status), ['expired', 'session'])
+    assert.deepEqual(root.expired, ['sid'])
+    assert.equal(JSON.stringify(sites).includes('abc'), false)
+    assert.equal(JSON.stringify(sites).includes('sekrit-uid'), false)
+
+    // 单条详情带值，用来填编辑表单。
+    const sid = root.cookies.find((entry) => entry.name === 'sid')
+    const detail = manager.getSiteCookie({ host: 'example.com', key: sid.key })
+    assert.equal(detail.entry.value, 'abc')
+    assert.throws(() => manager.getSiteCookie({ host: 'example.com', key: 'nope' }), /找不到这条 Cookie/)
+
+    // 改值 + 清到期：这条变成会话 Cookie，下次请求照带。
+    const updated = manager.updateSiteCookie({ host: 'example.com', key: sid.key, patch: { value: 'xyz', expiresAt: null } })
+    assert.equal(updated.entry.value, 'xyz')
+    assert.equal(updated.entry.status, 'session')
+    assert.equal(manager.siteCookieFor('https://www.example.com/a.iso').cookie.includes('sid=xyz'), true)
+
+    // 改域：条目搬到目标站点的记录下，原站点只留剩下的。
+    const uid = root.cookies.find((entry) => entry.name === 'uid')
+    const moved = manager.updateSiteCookie({ host: 'example.com', key: uid.key, patch: { domain: 'moved.test' } })
+    assert.equal(moved.host, 'moved.test')
+    assert.equal(manager.siteCookies['moved.test'].cookies.length, 1)
+    assert.equal(manager.siteCookies['example.com'].cookies.some((entry) => entry.name === 'uid'), false)
+
+    // 批量删除：一次调用删多条、只落盘一次，空站点记录被清掉。
+    const doomed = manager.listSiteCookies()
+      .flatMap((site) => site.cookies.filter((entry) => entry.name === 'token' || entry.name === 'old')
+        .map((entry) => ({ host: site.host, key: entry.key })))
+    const result = manager.removeSiteCookies({ items: doomed })
+    assert.equal(result.removed, 2)
+    assert.equal(result.hosts, 2)
+    assert.deepEqual(manager.listSiteCookies().map((site) => site.host), ['example.com', 'moved.test'])
+
+    // 一条都没有的删除不落盘、也不报错。
+    assert.equal(manager.removeSiteCookies({ items: [{ host: 'example.co.uk', key: 'x' }] }).removed, 0)
+  } finally {
+    manager.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+/** 造一个 Firefox 配置（真的 profiles.ini + 真的 cookies.sqlite），给注入 firefoxRoots 用。 */
+async function makeFirefoxProfile(root, rows, relative = 'Profiles/test.default') {
+  await mkdir(join(root, relative), { recursive: true })
+  const dir = join(root, relative)
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(join(dir, 'cookies.sqlite'))
+  db.exec(`CREATE TABLE moz_cookies (
+    id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '', name TEXT NOT NULL,
+    value TEXT NOT NULL, host TEXT NOT NULL, path TEXT NOT NULL, expiry INTEGER NOT NULL DEFAULT 0,
+    lastAccessed INTEGER NOT NULL DEFAULT 0, creationTime INTEGER NOT NULL DEFAULT 0,
+    isSecure INTEGER NOT NULL DEFAULT 0, isHttpOnly INTEGER NOT NULL DEFAULT 0,
+    inBrowserElement INTEGER NOT NULL DEFAULT 0, sameSite INTEGER NOT NULL DEFAULT 0,
+    rawSameSite INTEGER NOT NULL DEFAULT 0, schemeMap INTEGER NOT NULL DEFAULT 0)`)
+  const insert = db.prepare('INSERT INTO moz_cookies (name, value, host, path, expiry) VALUES (?, ?, ?, ?, ?)')
+  for (const row of rows) insert.run(row.name, row.value, row.host, row.path ?? '/', row.expiry ?? 0)
+  db.close()
+  await writeFile(join(root, 'profiles.ini'), `[Profile0]\nName=test\nIsRelative=1\nPath=${relative}\nDefault=1\n`, 'utf8')
+  return dir
+}
+
+test('Firefox 导入：按域筛选取值（含子域）、记来源、保留 hostOnly 与到期', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-firefox-import-'))
+  const firefoxRoot = await mkdtemp(join(tmpdir(), 'mtd-firefox-root-'))
+  try {
+    await makeFirefoxProfile(firefoxRoot, [
+      { name: 'sid', value: '1', host: 'example.com', expiry: Date.now() * 1000 + 86_400_000_000 },
+      { name: 'wide', value: '2', host: '.example.com' },
+      { name: 'api', value: '3', host: 'api.example.com' },
+      { name: 'other', value: '4', host: 'other.com' },
+    ])
+    const manager = await offlineManager(directory, { firefoxRoots: [firefoxRoot] })
+    const listed = await manager.listFirefoxProfiles()
+    assert.equal(listed.profiles.length, 1)
+    assert.equal(listed.profiles[0].cookies, 4)
+    assert.equal(listed.profiles[0].session, 3)
+    assert.ok(!('path' in listed.profiles[0]), '面板不需要绝对路径')
+
+    const imported = await manager.importFirefoxCookies({
+      id: listed.profiles[0].id,
+      domains: 'example.com',
+      verify: false,
+    })
+    assert.equal(imported.imported, 3, '域名筛选取到 example.com 与它的子域')
+    assert.equal(imported.total, 4)
+    assert.deepEqual(imported.source, { browser: 'Firefox', profile: 'test' })
+    assert.equal(manager.siteCookies['example.com'].source, 'browser')
+    assert.ok(manager.siteCookies['api.example.com'] !== undefined)
+    assert.equal(manager.siteCookies['other.com'], undefined, '没填的域名不导入')
+    const site = manager.listSiteCookies().find((item) => item.host === 'example.com')
+    assert.deepEqual(site.cookies.map((entry) => entry.hostOnly), [true, false])
+    assert.deepEqual(site.cookies.map((entry) => entry.status), ['valid', 'session'])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+    await rm(firefoxRoot, { recursive: true, force: true })
+  }
+})
+
+test('Firefox 导入：未知配置、没有 Cookie、域名不匹配都明确报错且不写站点 Cookie', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-firefox-errors-'))
+  const firefoxRoot = await mkdtemp(join(tmpdir(), 'mtd-firefox-errors-root-'))
+  try {
+    await makeFirefoxProfile(firefoxRoot, [{ name: 'a', value: '1', host: 'example.com' }])
+    const manager = await offlineManager(directory, { firefoxRoots: [firefoxRoot] })
+    const [{ id }] = (await manager.listFirefoxProfiles()).profiles
+    await assert.rejects(() => manager.importFirefoxCookies({}), /没有指定要读取的 Firefox 配置/)
+    await assert.rejects(() => manager.importFirefoxCookies({ id: 'nope' }), /没找到配置/)
+    await assert.rejects(
+      () => manager.importFirefoxCookies({ id, domains: 'nothing.test', verify: false }),
+      /没有 Cookie/,
+    )
+    assert.deepEqual(Object.keys(manager.siteCookies), [])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+    await rm(firefoxRoot, { recursive: true, force: true })
+  }
+})
+
+test('Firefox 导入：配置里一条 Cookie 都没有时给出可读的原因', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-firefox-empty-'))
+  const firefoxRoot = await mkdtemp(join(tmpdir(), 'mtd-firefox-empty-root-'))
+  try {
+    await makeFirefoxProfile(firefoxRoot, [])
+    const manager = await offlineManager(directory, { firefoxRoots: [firefoxRoot] })
+    const [{ id }] = (await manager.listFirefoxProfiles()).profiles
+    await assert.rejects(() => manager.importFirefoxCookies({ id }), /没有可导入的 Cookie/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+    await rm(firefoxRoot, { recursive: true, force: true })
+  }
+})
+
+test('浏览器导入（扩展桥与 Firefox 共用）：Cookie 走同一条保存通道并记来源', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mtd-cookie-import-'))
+  const manager = await offlineManager(directory)
+  try {
+    // 两条导入通道最后都落在 saveSiteCookies(source: 'browser')：这里直接验证落库形状。
+    const saved = manager.saveSiteCookies({
+      source: 'browser',
+      entries: [
+        { name: 'a', value: '1', domain: '.example.com', path: '/', hostOnly: false, expiresAt: Date.now() + 60000 },
+        { name: 'b', value: '2', domain: 'example.com', path: '/', hostOnly: true },
+      ],
+    })
+    assert.equal(saved.total, 2)
+    assert.equal(manager.siteCookies['example.com'].source, 'browser')
+    const site = manager.listSiteCookies().find((item) => item.host === 'example.com')
+    assert.equal(site.source, 'browser')
+    assert.deepEqual(site.cookies.map((entry) => entry.hostOnly), [false, true])
+    assert.deepEqual(site.cookies.map((entry) => entry.status), ['valid', 'session'])
+  } finally {
+    manager.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})

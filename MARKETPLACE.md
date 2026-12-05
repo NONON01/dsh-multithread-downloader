@@ -27,9 +27,9 @@ FTP/SFTP、BT/磁力、浏览器接管、代理、HLS/DASH。
 
 ![下载器面板](docs/screenshots/panel.png)
 
-### 目录选择器
+### 查看方式与高级选项
 
-![选择下载目录](docs/screenshots/picker.png)
+![查看方式](docs/screenshots/panel-tasks.png)
 
 ### 对话进度条
 

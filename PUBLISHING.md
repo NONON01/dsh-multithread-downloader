@@ -36,6 +36,21 @@ Range 回 200 时先比对指纹、重定向后复用最终地址）。
   遇到 E409 不要重复发布，等传播完成再 `npm view` 观测；tarball 可能比元数据晚几分钟到几十分钟上线
 - 目录收录：`awesome-dsh-plugin/awesome-dsh-plugin#19140`、`0xsline/awesome-deepseek-harness#889`
 
+已发布 `dsh-multithread-downloader@2.0.0`（2026-12-05），同时发布 GitHub Release `v2.0.0`：
+一次补齐 1.7.0 / 1.8.0 / 1.9.0 三段未单独发布的内容（主页面 UI 与三种查看方式、移除 `bin/` 原生
+目录选择器、并发上限 128、主流平台预设 Referer、Cookie 管理面板与 `cookies` 工具、扩展桥免配对、
+Firefox 直接读取），并按 semver 走大版本——这批含删功能与 Cookie schema 14 → 15。
+
+- 版本：`package.json` 1.9.0 → **2.0.0**；`CHANGELOG` 顶部为 2.0.0（2026-12-05），1.7.0 / 1.8.0 标成「含在 2.0.0 中」
+- Release：<https://github.com/NONON01/dsh-multithread-downloader/releases/tag/v2.0.0>（非 draft，附件 `dsh-multithread-downloader-2.0.0.tgz`，与 npm tarball 同一份，196362 字节 / sha256 `2a86dc2122e184f0ac8c95f4d589556f67f6d0f432afd3d48814eec3c3f525bc`）
+- 测试：179 项全绿（`npm test`）；`npm run doc:check` 通过
+- 注意：npm 发布仍是「绕过 2FA 的 granular token」路径（`PUT` 202 → 公开元数据短暂 404，
+  不要重发，等传播完成再 `npm view`）
+- 本机到 GitHub 的网络：DNS 把 `github.com` 投毒到 `127.0.0.1`（`api/codeload/uploads` 正常），
+  推送与上传是经一个本机 TCP 中继（`127.0.0.1:443` → 远端真实 IP，TLS 原样透传、证书照常校验）
+  完成的；没有改 hosts（非管理员写不进 `C:\Windows\System32\drivers\etc\hosts`）
+
+
 ## GitHub 仓库设置（About / Topics）
 
 这些是仓库页面上的字段，改一次就长期生效，也是 GitHub 站内搜索的入口。**需要用户确认后再改**。

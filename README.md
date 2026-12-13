@@ -33,9 +33,20 @@ npm i dsh-multithread-downloader
 
 **运行环境**
 
-- DSH `>=0.2.1-rc.2`，已在 0.2.2-rc.5 上验证
+- DSH `>=0.2.1-rc.2`，已在 `0.2.2-rc.5` 与 `0.3.0-rc.1` 上验证
 - Node `>=22`
 - 传输对象为 HTTP/HTTPS 直链
+
+**DSH 版本兼容**
+
+`0.3.0-rc.1` 的客户端破坏性变更不涉及本插件用到的接口，升级后无需改动即可加载（bundle `enabled`、fiber `active`、三个界面插槽全部就绪）：
+
+- React 19 运行时：客户端组件仅使用 `createElement` / `useState` / `useEffect` / `useCallback` / `useRef`，未调用 `ReactDOM.render`、`findDOMNode` 等已移除接口，也未打包自带的 React 副本
+- `ui-slots` 动态插件化：未引入 `ui-slots` / `ui-primitives` / `ui-dockkit`，三个插槽沿用既有名称（`main`、`sidebar.panellist`、`conversation.input.dock`）
+- Web 注册点调整：仅调用 `ctx.webServer.register`，不使用 `renderIndex` / `collectIndexInjections`
+- 工具与执行环境：四个工具均为无条件注册，不引用 `tool-executor-*` 包名，不涉及执行环境守护进程
+
+跨版本升级本插件只需重新启用 bundle；若 DSH 版本超出清单声明的 peer 范围（`@deepseek-ai/dsh`），插件管理会以 `incompatible-version` 跳过加载，此时升级本插件或等待兼容版本即可。
 
 ## 功能特性
 

@@ -33,7 +33,7 @@ npm i dsh-multithread-downloader
 
 **运行环境**
 
-- DSH `>=0.2.1-rc.2`，已在 `0.2.2-rc.5`、`0.3.0-rc.1` 与 `0.3.0-rc.2` 上验证
+- DSH `>=0.2.1-rc.2`，已在 `0.2.2-rc.5` 与 `0.3.0-rc.1` / `0.3.0-rc.2` / `0.3.0-rc.4` 上验证
 - Node `>=22`
 - 传输对象为 HTTP/HTTPS 直链
 
@@ -46,7 +46,7 @@ npm i dsh-multithread-downloader
 - Web 注册点调整：仅调用 `ctx.webServer.register`，不使用 `renderIndex` / `collectIndexInjections`
 - 工具与执行环境：四个工具均为无条件注册，不引用 `tool-executor-*` 包名，不涉及执行环境守护进程
 
-`0.3.0-rc.2` 相对 `0.3.0-rc.1` 只新增了一项升级指引（旧版自动电脑操作包的原生构建产物清理），与本插件无关，bundle 升级后直接为 `active`。
+`0.3.0-rc.2` 的升级指引共四项，均围绕自动电脑操作与内置聊天预设（CUA 默认开启、默认提供 `computer-use` 技能、旧原生构建产物清理、聊天模式工具收窄为网页工具），与本插件无关；`0.3.0-rc.3` 与 `0.3.0-rc.4` 没有新增任何升级指引条目。升级到 `0.3.0-rc.4` 后 bundle 直接为 `active`。
 
 跨版本升级本插件只需重新启用 bundle；若 DSH 版本超出清单声明的 peer 范围（`@deepseek-ai/dsh`），插件管理会以 `incompatible-version` 跳过加载，此时升级本插件或等待兼容版本即可。
 
